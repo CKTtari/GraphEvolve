@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from graphevolve.agents import SourceContextTooLarge, _context
+from graphevolve.agents import SourceContextTooLarge, _compact_node, _context
 from graphevolve.artifacts import ArtifactStore
 from graphevolve.execution import Executor, Verifier
 from graphevolve.llm import (
@@ -81,6 +81,15 @@ def test_agent_context_is_bounded_but_keeps_directed_graph_identity() -> None:
     assert '"node_id":"node-29"' in rendered
     assert '"parent_variant_id":"node-28"' in rendered
     assert "truncated" in rendered
+
+
+def test_memory_trace_compacts_nested_change_but_keeps_edge_direction() -> None:
+    item = {"card_id": "child", "memory_graph_trace": {"path": ["root", "child"],
+            "edges": [{"source": "root", "target": "child", "relation": "lineage",
+                       "target_change": {"title": "candidate", "change_logic": "x" * 3000}}]}}
+    edge = _compact_node(item)["memory_graph_trace"]["edges"][0]
+    assert (edge["source"], edge["target"], edge["relation"]) == ("root", "child", "lineage")
+    assert len(edge["target_change"]["change_logic"]) < 600
 
 
 def test_candidate_context_preserves_original_indices() -> None:
@@ -218,6 +227,30 @@ def test_schema_correction_receives_previous_invalid_patch() -> None:
     assert "symbol=null" in requests[1]["messages"][3]["content"]
 
 
+def test_llm_keeps_schema_prefix_stable_and_sets_only_requested_role_effort() -> None:
+    requests = []
+
+    def create(**kwargs):
+        requests.append(kwargs)
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(
+            content=json.dumps({"summary": "ok", "expected_test": "run", "edits": [{
+                "operation": "create", "path": "solution.py", "new_text": "pass",
+                "purpose": "initial implementation",
+            }]})
+        ))])
+
+    llm = OpenAICompatibleLLM.__new__(OpenAICompatibleLLM)
+    llm.model, llm.deadline, llm.log_path = "test", None, None
+    llm.reasoning_effort_by_role = {"CodePlanArtifact": "low"}
+    llm.client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    llm.complete("system", "first task", CodePlanArtifact)
+    llm.complete("system", "second task", CodePlanArtifact)
+    first = requests[0]["messages"][1]["content"]
+    second = requests[1]["messages"][1]["content"]
+    assert first.removesuffix("first task") == second.removesuffix("second task")
+    assert all(request["reasoning_effort"] == "low" for request in requests)
+
+
 def test_llm_request_timeout_is_bounded_before_research_deadline() -> None:
     requests = []
 
@@ -232,6 +265,107 @@ def test_llm_request_timeout_is_bounded_before_research_deadline() -> None:
     with pytest.raises(LLMRequestTimeout):
         llm.complete("system", "request", CodePlanArtifact)
     assert requests[0]["timeout"] == 300.0
+
+
+def test_transient_provider_error_retries_and_records_wait(monkeypatch) -> None:
+    import httpx
+    from openai import APIStatusError
+
+    calls = []
+    request = httpx.Request("POST", "https://example.test")
+    response = httpx.Response(502, request=request)
+
+    def create(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            raise APIStatusError("temporary", response=response, body=None)
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(
+            content=json.dumps({"summary": "ok", "expected_test": "run", "edits": [{
+                "operation": "create", "path": "solution.py", "new_text": "pass",
+                "purpose": "initial implementation",
+            }]})
+        ))])
+
+    monkeypatch.setattr("graphevolve.llm.time.sleep", lambda _: None)
+    llm = OpenAICompatibleLLM.__new__(OpenAICompatibleLLM)
+    llm.model, llm.deadline, llm.log_path = "test", None, None
+    llm.client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    assert llm.complete("system", "request", CodePlanArtifact).summary == "ok"
+    assert len(calls) == 2
+    assert llm.api_wait_seconds >= 0
+
+
+def test_transient_connection_retried_for_structured_and_coding_calls(monkeypatch) -> None:
+    import httpx
+    from openai import APIConnectionError
+
+    monkeypatch.setattr("graphevolve.llm.time.sleep", lambda _: None)
+    request = httpx.Request("POST", "https://example.test")
+    for coding in (False, True):
+        calls = []
+
+        def create(_calls=calls, _coding=coding, **kwargs):
+            _calls.append(kwargs)
+            if len(_calls) == 1:
+                raise APIConnectionError(request=request)
+            if _coding:
+                message = SimpleNamespace(content=None, tool_calls=[], model_dump=lambda **_: {"role": "assistant"})
+                return SimpleNamespace(choices=[SimpleNamespace(message=message)], usage=None)
+            message = SimpleNamespace(content=json.dumps({"summary": "ok", "expected_test": "run", "edits": [{
+                "operation": "create", "path": "solution.py", "new_text": "pass", "purpose": "test",
+            }]}))
+            return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+        llm = OpenAICompatibleLLM.__new__(OpenAICompatibleLLM)
+        llm.model, llm.deadline, llm.log_path = "test", None, None
+        llm.api_wait_seconds, llm.request_timeout_seconds = 0.0, 30.0
+        llm.reasoning_effort_by_role = {}
+        llm.client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        if coding:
+            assert llm.coding_tool_turn([], []) == {"role": "assistant"}
+        else:
+            assert llm.complete("system", "request", CodePlanArtifact).summary == "ok"
+        assert len(calls) == 2 and llm.api_wait_seconds >= 0
+
+
+def test_research_clock_excludes_api_wait() -> None:
+    trail = GraphEvolve.__new__(GraphEvolve)
+    llm = SimpleNamespace(api_wait_seconds=0.0)
+    trail.question_agent = SimpleNamespace(llm=llm)
+    before = trail._budget_now()
+    llm.api_wait_seconds = 120.0
+    assert abs((trail._budget_now() - before) + 120.0) < 0.5
+
+
+def test_experiment_memory_preserves_all_evaluator_metrics(tmp_path: Path) -> None:
+    memory = ExperimentMemory(tmp_path)
+    card = memory.add(MemoryCard(task_id="finance", session_id="s", variant_id="v",
+                                 question="compare", conclusion="measured", relation="explore",
+                                 decision="adopt", metric=0.08,
+                                 metrics={"rank_ic": 0.08, "net_total_return": -0.17},
+                                 measured_facts=["measured by evaluator"]))
+    assert memory.graph.nodes[card.card_id]["metrics"]["net_total_return"] == -0.17
+    retrieved = memory.search("finance", "compare", seed_variant_ids=["v"])[0]
+    assert _compact_node(retrieved)["metrics"] == {"rank_ic": 0.08, "net_total_return": -0.17}
+    graph_path = tmp_path / "methods.json"
+    graph = ExperimentPathGraph(graph_path)
+    graph.add_node(PathNode(variant_id="v", title="measured", mutation_class=MutationClass.IMPLEMENTATION,
+                            question="compare", evidence_summary="measured", status="adopted",
+                            metric=0.08, metrics=card.metrics))
+    restored = ExperimentPathGraph(graph_path)
+    assert _compact_node(restored.graph.nodes["v"])["metrics"]["net_total_return"] == -0.17
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows unbiased interrupt clock")
+def test_active_clock_uses_unbiased_interrupt_time(monkeypatch) -> None:
+    from graphevolve import clock
+
+    values = iter([100.0, 100.0, 102.0])
+    monkeypatch.setattr(clock, "_unbiased_seconds", lambda: next(values))
+    monkeypatch.setattr(clock, "_offset", 0.0)
+    assert clock.active_monotonic() == 100.0
+    assert clock.active_monotonic() == 100.0
+    assert clock.active_monotonic() == 102.0
 
 
 def test_artifact_store_round_trip(tmp_path: Path) -> None:
@@ -310,7 +444,7 @@ def test_numeric_tie_does_not_replace_incumbent(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("legacy_prior", [False, True])
-def test_prior_project_cards_are_read_only_context(tmp_path: Path, legacy_prior: bool) -> None:
+def test_new_project_never_reads_other_projects_cards(tmp_path: Path, legacy_prior: bool) -> None:
     template = tmp_path / "template"
     template.mkdir()
     contract = TaskContract(
@@ -356,18 +490,69 @@ def test_prior_project_cards_are_read_only_context(tmp_path: Path, legacy_prior:
     (memory_dir / "cards.jsonl").write_text(
         "".join(card.model_dump_json() + "\n" for card in cards), encoding="utf-8"
     )
+    original_cards = (memory_dir / "cards.jsonl").read_bytes()
     trail = GraphEvolve(
         state_root,
         FakeLLM(),
         project_id="current",
-        prior_project_id="prior",
     )
-    trail.project = current_manager.load_project("current")
-    context = trail._prior_evidence_context(contract)
-    assert [row["variant_id"] for row in context] == ["old-b", "old-a"]
-    assert all(row["read_only"] for row in context)
-    assert all(row["source_project_id"] == "prior" for row in context)
+    trail._ensure_project_session(contract)
+    state = trail._state(contract, 1000, None)
+    assert state.memory_context == []
+    assert state.graph_context == []
+    assert state.method_pool == []
+    assert state.incumbent_metric is None
+    assert state.incumbent_variant_id is None
+    assert "prior_evidence_context" not in state.model_dump()
+    assert (memory_dir / "cards.jsonl").read_bytes() == original_cards
     assert not (current_manager.project_path(current_manager.load_project("current")) / "memory" / "cards.jsonl").exists()
+
+
+def test_existing_research_needs_explicit_resume_and_keeps_its_memory(tmp_path: Path) -> None:
+    template = tmp_path / "template"
+    template.mkdir()
+    contract = TaskContract(
+        task_id="cold-start-boundary", description="toy memory", workspace_template=str(template),
+        allowed_data_paths=[], run_command=[sys.executable, "solution.py"], metric_name="loss",
+    )
+    root = tmp_path / "state"
+    initial = GraphEvolve(root, FakeLLM(), project_id="trial")
+    initial._ensure_project_session(contract)
+    card = initial.experiment_memory.add(MemoryCard(
+        task_id=contract.task_id, session_id=initial.session_id, variant_id="measured",
+        question="toy memory", conclusion="same research evidence", relation="explore",
+        decision="adopt", metric=0.3,
+    ))
+    original_cards = initial.experiment_memory.path.read_bytes()
+    project_path = initial.projects.project_path(initial.project)
+    sessions_before = sorted(path.name for path in (project_path / "sessions").iterdir())
+    implicit = GraphEvolve(root, FakeLLM(), project_id="trial")
+    with pytest.raises(ValueError, match="new project ID to start from zero"):
+        implicit.run_iteration(contract, 1000)
+    with pytest.raises(ValueError, match="new project ID to start from zero"):
+        implicit.run_iteration(contract, 1000)
+    invented = GraphEvolve(root, FakeLLM(), project_id="trial", session_id="new-session")
+    with pytest.raises(ValueError, match="existing session ID"):
+        invented.run_iteration(contract, 1000)
+    assert sorted(path.name for path in (project_path / "sessions").iterdir()) == sessions_before
+    resumed = GraphEvolve(root, FakeLLM(), project_id="trial", session_id=initial.session_id)
+    resumed._ensure_project_session(contract)
+    context = resumed._state(contract, 1000, None).memory_context
+    assert any(row["card_id"] == card.card_id for row in context)
+    assert resumed.experiment_memory.path.read_bytes() == original_cards
+    fresh = GraphEvolve(root, FakeLLM(), project_id="independent-trial")
+    fresh._ensure_project_session(contract)
+    assert fresh._state(contract, 1000, None).memory_context == []
+
+
+def test_legacy_prior_cards_are_not_forwarded_to_agents() -> None:
+    prompt = _context("Inspect current research", state={
+        "task_id": "legacy", "iteration": 1, "remaining_seconds": 1000,
+        "prior_evidence_context": [{"conclusion": "FORBIDDEN_CROSS_PROJECT_EVIDENCE"}],
+        "memory_context": [{"conclusion": "CURRENT_RESEARCH_EVIDENCE"}],
+    })
+    assert "FORBIDDEN_CROSS_PROJECT_EVIDENCE" not in prompt
+    assert "CURRENT_RESEARCH_EVIDENCE" in prompt
 
 
 def test_initial_candidate_coverage_requires_a_distinct_direction() -> None:
@@ -457,15 +642,6 @@ def test_composition_candidate_is_not_penalized_before_positive_history(tmp_path
     )
     signal = graph.selection_signal(candidate, 300)
     assert signal["composition_penalty"] is False
-
-def test_search_policy_changes_value_weights() -> None:
-    breadth = ValueWeights.for_search_policy("breadth", 1, 3)
-    balanced_late = ValueWeights.for_search_policy("balanced", 5, 3)
-    depth = ValueWeights.for_search_policy("depth", 1, 3)
-    assert breadth.beta > breadth.alpha
-    assert balanced_late.alpha > balanced_late.beta
-    assert depth.alpha > depth.beta
-
 
 def test_portfolio_respects_minimization_metric(tmp_path: Path) -> None:
     from graphevolve.portfolio import PortfolioManager, VariantProfile
@@ -1272,6 +1448,93 @@ class FakeLLM:
         raise AssertionError(f"unexpected response type: {response_model}")
 
 
+def test_coding_clarification_revises_same_round_then_executes(tmp_path) -> None:
+    class ClarifyThenImplement(FakeLLM):
+        supports_coding_tools = True
+
+        def __init__(self):
+            self.calls = 0
+            self.proposals = 0
+
+        def complete(self, system, user, response_model):
+            if response_model is CandidateProposalArtifact:
+                self.proposals += 1
+                if self.proposals > 1:
+                    assert "the fold protocol is ambiguous" in user
+                    proposal = super().complete(system, user, response_model)
+                    proposal.candidates[0].required_invariants = ["use a 3-fold chronological protocol"]
+                    return proposal
+            return super().complete(system, user, response_model)
+
+        def coding_tool_turn(self, messages, tools):
+            self.calls += 1
+            if self.calls == 1:
+                name, args = "request_replan", {"issue": "the fold protocol is ambiguous",
+                    "evidence": "two fold counts", "suggested_resolution": "select one protocol"}
+            elif self.calls == 2:
+                name, args = "create_file", {"path": "solution.py", "purpose": "predict",
+                    "content": "open('predictions.csv', 'w').write('prediction\\n1\\n')\n"}
+            else:
+                name, args = "finish", {"summary": "implementation", "expected_test": "run"}
+            return {"role": "assistant", "tool_calls": [{"id": str(self.calls), "type": "function",
+                    "function": {"name": name, "arguments": json.dumps(args)}}]}
+
+    template = tmp_path / "template"
+    template.mkdir()
+    (template / "evaluate.py").write_text(
+        "import json\njson.dump({'score': 0.8}, open('metrics.json', 'w'))\n", encoding="utf-8")
+    contract = TaskContract(task_id="clarify-round", description="test", workspace_template=str(template),
+                            allowed_data_paths=[], run_command=[sys.executable, "solution.py"],
+                            evaluation_command=[sys.executable, "evaluate.py"], metric_name="score",
+                            editable_paths=["solution.py"], required_outputs=["predictions.csv"])
+    trail = GraphEvolve(tmp_path / "state", ClarifyThenImplement())
+    results = trail.run_research(contract, total_seconds=120, max_iterations=1)
+    assert [result.completed_research for result in results] == [False, True]
+    assert [result.iteration for result in results] == [1, 1]
+    assert results[0].run is None
+    feedback = trail.store.get(results[0].artifact_ids["coding_replan_request"])
+    assert feedback["payload"]["evidence"] == "two fold counts"
+    assert results[-1].run.metric == 0.8
+
+
+def test_tool_coder_repairs_execution_failure_using_actual_feedback(tmp_path) -> None:
+    class RepairingToolLLM(FakeLLM):
+        supports_coding_tools = True
+
+        def __init__(self):
+            self.calls = 0
+
+        def coding_tool_turn(self, messages, tools):
+            self.calls += 1
+            if self.calls == 1:
+                name, args = "create_file", {"path": "solution.py", "purpose": "predict",
+                    "content": "raise RuntimeError('repair me')\n"}
+            elif self.calls in (2, 5):
+                name, args = "finish", {"summary": "implementation", "expected_test": "run"}
+            elif self.calls == 3:
+                assert "repair me" in messages[1]["content"]
+                name, args = "read_file", {"path": "solution.py"}
+            else:
+                name, args = "edit_file", {"path": "solution.py", "old_string": "raise RuntimeError('repair me')",
+                    "new_string": "open('predictions.csv', 'w').write('prediction\\n1\\n')", "purpose": "repair"}
+            return {"role": "assistant", "tool_calls": [{"id": str(self.calls), "type": "function",
+                    "function": {"name": name, "arguments": json.dumps(args)}}]}
+
+    template = tmp_path / "template"
+    template.mkdir()
+    (template / "evaluate.py").write_text(
+        "import json\njson.dump({'score': 0.8}, open('metrics.json', 'w'))\n", encoding="utf-8")
+    contract = TaskContract(task_id="tool-repair", description="test", workspace_template=str(template),
+                            allowed_data_paths=[], run_command=[sys.executable, "solution.py"],
+                            evaluation_command=[sys.executable, "evaluate.py"], metric_name="score",
+                            editable_paths=["solution.py"], required_outputs=["predictions.csv"])
+    trail = GraphEvolve(tmp_path / "state", RepairingToolLLM())
+    results = trail.run_research(contract, total_seconds=120, max_iterations=1)
+    assert len(results) == 1 and results[0].completed_research
+    assert results[0].run.metric == 0.8
+    assert results[0].artifact_ids["repair"]
+
+
 class DeadlineDuringMemoryFakeLLM(FakeLLM):
     """Simulates the shared budget expiring during post-run memory writing."""
 
@@ -1286,6 +1549,7 @@ class DeadlineDuringMemoryFakeLLM(FakeLLM):
             self.assessment_calls += 1
             if self.assessment_calls == 2:
                 raise LLMDeadlineExceeded("research budget exhausted during memory write")
+            return AssessmentArtifact(decision="adopt", reason="valid result")
         return super().complete(system, user, response_model)
 
 
@@ -1346,6 +1610,8 @@ class SemanticRetryFakeLLM(FakeLLM):
             assert "predictions.csv" in context["actual_diff"]
             assert f"# marker {self.review_calls - 1}" in context["actual_diff"]
             assert context["change"]["mutation_class"] == "implementation"
+            assert all("new_text" not in edit and "old_text" not in edit
+                       for edit in context["plan"]["edits"])
             passed = self.review_calls >= 5
             return ImplementationReviewArtifact(
                 passed=passed,
@@ -1857,10 +2123,19 @@ def test_orchestrator_runs_a_full_adopted_iteration(tmp_path: Path) -> None:
         protected_paths=["evaluate.py", "metrics.json"],
     )
     trail = GraphEvolve(tmp_path / "project", FakeLLM())
+    original_verify = trail.verifier.verify
+    verification_calls = []
+
+    def verify_once(*args, **kwargs):
+        verification_calls.append(1)
+        return original_verify(*args, **kwargs)
+
+    trail.verifier.verify = verify_once
     result = trail.run_iteration(contract, remaining_seconds=120)
     assert result.assessment is not None
     assert result.assessment.decision == "adopt"
     assert result.run is not None and result.run.metric == 0.8
+    assert len(verification_calls) == 1
     assert any(node["status"] == "adopted" for node in trail.graph.latest_nodes())
 
 
@@ -2304,3 +2579,15 @@ def test_experiment_memory_returns_relevant_cards(tmp_path: Path) -> None:
     )
     results = memory.search("task", "categorical encoding experiment")
     assert results and results[0]["variant_id"] == "v1"
+def test_project_specific_key_precedes_shared_environment(tmp_path, monkeypatch):
+    import graphevolve.llm as llm
+
+    fake_module = tmp_path / "src" / "graphevolve" / "llm.py"
+    fake_module.parent.mkdir(parents=True)
+    (tmp_path / ".env").write_text("GRAPHEVOLVE_LLM_API_KEY=project-secret\n", encoding="utf-8")
+    monkeypatch.setattr(llm, "__file__", str(fake_module))
+    monkeypatch.setenv("GRAPHEVOLVE_LLM_API_KEY", "different-secret")
+    monkeypatch.setenv("LLM_API_KEY", "other-project-secret")
+    assert llm._api_key_from_project("GRAPHEVOLVE_LLM_API_KEY") == "project-secret"
+    assert llm._api_key_from_project("LLM_API_KEY") == "other-project-secret"
+

@@ -7,6 +7,10 @@ Both systems used `gpt-6-luna`. Each comparison uses the same task split and
 independent evaluator. This is a local evaluation of three selected MLE-bench
 Lite tasks, not an official MLE-bench leaderboard score.
 
+These are **historical results with unmatched search budgets**, not a
+matched-budget comparison. The next [shared five-hour protocol](COMPARISON.md)
+has been prepared but has no measured results yet.
+
 | Task | Metric | MLEvolve reference | GraphEvolve best / final retained | Completed research rounds |
 | --- | --- | ---: | ---: | ---: |
 | spooky-author-identification | multiclass log loss ↓ | 0.345936049 | 0.323023329 | 20 |
@@ -32,6 +36,14 @@ Raw scores from different tasks are not averaged.
 - GraphEvolve used read-only cards from its earlier experiments. These runs
   are not cold starts; historical evidence and different search lengths prevent
   attributing the score differences solely to the system design.
+  On 2026-10-14, stored research-state artifacts confirmed prior cards in all
+  three runs: Spooky started with 6 cards, Insults with 6 and NOMAD with 4.
+  These runs did not meet the required from-zero protocol. The cross-project
+  import feature has been removed; the stored results remain historical only.
+- The Insults and NOMAD reference configurations set MLEvolve to 8 steps and
+  14,400 seconds and disabled global memory; GraphEvolve used a 20-round,
+  18,000-second configuration and prior cards. The 4.5238% historical summary
+  must not be described as an equal-budget or full-memory baseline comparison.
 - NOMAD uses the prepared 90/10 CSV split for both systems and omits crystal
   geometry files. It is a CSV-only evaluation, not the full competition setup.
 - These are individual completed runs, not multi-seed estimates of expected

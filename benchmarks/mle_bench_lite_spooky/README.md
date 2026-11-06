@@ -15,10 +15,10 @@ python prepare_from_hf.py
 python run_graph_evolve.py --model your-model --api-key-env LLM_API_KEY --base-url https://your-endpoint/v1 --budget-seconds 18000 --max-iterations 20 --max-repair-steps 100 --project-id spooky-trial --state-dir runs/graphevolve_state
 ```
 
-The runner prints the localhost dashboard URL. It accepts `--session-id` to
-resume the same run and `--prior-project-id` to read earlier experiment cards.
-Neither option substitutes a fixed predictor. Technical repairs do not consume
-research rounds, and the best valid checkpoint is retained.
+The runner prints the localhost dashboard URL. Use a fresh `--project-id` for
+an independent trial, or its existing `--session-id` to resume the same research.
+Independent trials do not read earlier projects' experiment cards. Technical
+repairs do not consume research rounds, and the best valid checkpoint is retained.
 
 `mlevolve_description.md` describes the corresponding baseline task interface.
 See [current results](../RESULTS.md) for scores and comparison conditions.

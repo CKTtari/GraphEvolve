@@ -15,7 +15,7 @@ Install the repository with `python -m pip install -e ".[dev,benchmark]"` before
 running an adapter. The MLE-bench adapters all accept:
 
 ```powershell
-python run_graph_evolve.py --model your-model --api-key-env LLM_API_KEY --base-url https://your-endpoint/v1 --budget-seconds 18000 --max-iterations 20 --max-repair-steps 100 --project-id unique-project --state-dir runs/graphevolve_state
+python run_graph_evolve.py --model your-model --base-url https://your-endpoint/v1 --budget-seconds 18000 --max-iterations 20 --max-repair-steps 100 --project-id unique-project --state-dir runs/graphevolve_state
 ```
 
 Run from the adapter directory. Use a distinct project ID for each independent
@@ -27,3 +27,7 @@ The current [results and comparison conditions](RESULTS.md) describe three
 selected tasks. They are not a result for the full MLE-bench Lite task set.
 Keep task metrics separate and record any reduced data scope, interrupted
 reference run or reused experimental evidence.
+
+For the next MLEvolve comparison, use the shared
+[five-hour comparison protocol](COMPARISON.md). Its preparation and inspection
+commands are offline; execution requires an explicit `--execute` flag.

@@ -41,12 +41,14 @@ def main() -> None:
     show_map.add_argument("workspace")
 
     run = commands.add_parser("run", help="run one autonomous experiment iteration")
+    run.add_argument("--coding-mode", choices=("tools", "plan"), default="tools",
+                     help="use the interactive coding loop, or legacy plans for providers without tool calling")
     run.add_argument("--contract", required=True, help="task contract JSON")
     run.add_argument(
         "--project-root", required=True, help="directory for GraphEvolve state"
     )
     run.add_argument("--model", required=True)
-    run.add_argument("--api-key-env", default="LLM_API_KEY")
+    run.add_argument("--api-key-env", default="GRAPHEVOLVE_LLM_API_KEY")
     run.add_argument("--base-url", default=None)
     run.add_argument(
         "--llm-log",
@@ -71,14 +73,6 @@ def main() -> None:
         "--project-id",
         default=None,
         help="project name; omit to use the task_id as the project name",
-    )
-    run.add_argument(
-        "--prior-project-id",
-        default=None,
-        help=(
-            "optional completed project whose measured cards are exposed as "
-            "read-only evidence; its graph and code are not reused"
-        ),
     )
 
     pause = commands.add_parser("pause", help="pause a session and keep its handoff")
@@ -109,7 +103,7 @@ def main() -> None:
     export.add_argument(
         "--model", required=True, help="used only to construct the client"
     )
-    export.add_argument("--api-key-env", default="LLM_API_KEY")
+    export.add_argument("--api-key-env", default="GRAPHEVOLVE_LLM_API_KEY")
     export.add_argument("--base-url", default=None)
 
     dashboard = commands.add_parser(
@@ -191,13 +185,13 @@ def main() -> None:
         api_key_env=args.api_key_env,
         base_url=args.base_url,
         log_path=getattr(args, "llm_log", None),
+        enable_coding_tools=getattr(args, "coding_mode", "tools") == "tools",
     )
     trail = GraphEvolve(
         args.project_root,
         llm,
         session_id=getattr(args, "session_id", None),
         project_id=getattr(args, "project_id", None),
-        prior_project_id=getattr(args, "prior_project_id", None),
     )
     if args.command == "export-trajectory":
         print(trail.export_trajectory(args.output))

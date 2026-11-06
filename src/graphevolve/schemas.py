@@ -142,10 +142,6 @@ class ResearchState(BaseModel):
     path_hints: list[dict[str, Any]] = Field(default_factory=list)
     portfolio_context: list[dict[str, Any]] = Field(default_factory=list)
     memory_context: list[dict[str, Any]] = Field(default_factory=list)
-    # Optional read-only evidence imported from another completed project. The
-    # IDs in this list must never be used as code parents or current-project
-    # graph edges.
-    prior_evidence_context: list[dict[str, Any]] = Field(default_factory=list)
     method_pool: list[dict[str, Any]] = Field(default_factory=list)
     memory_graph_context: dict[str, Any] = Field(default_factory=dict)
 
@@ -325,6 +321,7 @@ class PathNode(BaseModel):
     evidence_summary: str
     applicable_conditions: list[str] = Field(default_factory=list)
     metric: float | None = None
+    metrics: dict[str, float] = Field(default_factory=dict)
     wall_seconds: float | None = None
     failure_risk: float = 0.0
     status: Literal[

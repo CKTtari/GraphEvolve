@@ -80,13 +80,15 @@ conda run -n nlphw pytest
 
 ## Run a task
 
-Set your API key in an environment variable. Model and endpoint are launch-time
-settings for an OpenAI-compatible API; credentials are not saved in project
-metadata or trajectories.
+Place `GRAPHEVOLVE_LLM_API_KEY=your-key` in the repository-root `.env` file,
+which Git ignores. GraphEvolve reads that project-local value before any
+environment variable of the same name. Alternatively, set the dedicated
+`GRAPHEVOLVE_LLM_API_KEY` process environment variable. An explicitly selected
+`--api-key-env` uses that named environment variable instead. Model and endpoint
+are launch-time settings; credentials are not saved in experiment artifacts.
 
 ```powershell
-$env:LLM_API_KEY = "your-key"
-python -m graphevolve run --contract .\task_contract.json --project-root .\graphevolve_state --project-id example --model your-model --api-key-env LLM_API_KEY --base-url https://your-endpoint/v1 --remaining-seconds 18000 --max-iterations 20
+python -m graphevolve run --contract .\task_contract.json --project-root .\graphevolve_state --project-id example --model your-model --base-url https://your-endpoint/v1 --remaining-seconds 18000 --max-iterations 20
 ```
 
 The task contract declares `workspace_template`, allowed data and editable paths,
@@ -95,9 +97,10 @@ independent evaluator, also declare `private_evaluator_dir` and
 `private_evaluation_command`. See the [benchmark adapters](benchmarks/README.md)
 for complete contracts and preparation instructions.
 
-Resume with the same `--project-id` and `--session-id`. To expose a completed
-project's cards as read-only reference, add `--prior-project-id`; its code and
-graph nodes are not copied into the new project.
+Start each independent trial with a new `--project-id`. Its code, method pool
+and experiment memory begin from the task interface without another project's
+cards. Resume the same research with its existing `--project-id` and
+`--session-id`; reusing a project with history without a session ID is rejected.
 
 ```powershell
 python -m graphevolve dashboard --project-root .\graphevolve_state --project-id example --session-id SESSION_ID --output .\dashboard.html

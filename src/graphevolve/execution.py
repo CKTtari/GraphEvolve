@@ -11,11 +11,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from .clock import active_monotonic
 from .schemas import RunArtifact, TaskContract, VerificationResult
 
 
@@ -145,7 +145,7 @@ class Executor:
         interval, lets an optional monitor callback request termination, and
         respects only the shared research deadline or an explicit hard cap.
         """
-        started = time.perf_counter()
+        started = active_monotonic()
         environment = {
             **os.environ,
             "GRAPHEVOLVE_METRIC_FILE": contract.metric_file,
@@ -175,7 +175,7 @@ class Executor:
                     command=contract.run_command,
                     return_code=-5,
                     timed_out=smoke_timed_out,
-                    wall_seconds=time.perf_counter() - started,
+                    wall_seconds=active_monotonic() - started,
                     stdout=self._bounded_text(smoke_stdout),
                     stderr=self._bounded_text(f"smoke command failed: {smoke_stderr}"),
                     smoke_return_code=smoke_return_code,
@@ -200,7 +200,7 @@ class Executor:
                     command=contract.run_command,
                     return_code=-6,
                     timed_out=test_timed_out,
-                    wall_seconds=time.perf_counter() - started,
+                    wall_seconds=active_monotonic() - started,
                     stdout=self._bounded_text(test_stdout),
                     stderr=self._bounded_text(f"test command failed: {test_stderr}"),
                     smoke_return_code=smoke_return_code,
@@ -287,7 +287,7 @@ class Executor:
             command=contract.run_command,
             return_code=return_code,
             timed_out=timed_out,
-            wall_seconds=time.perf_counter() - started,
+            wall_seconds=active_monotonic() - started,
             stdout=self._bounded_text(stdout),
             stderr=self._bounded_text(stderr),
             evaluation_return_code=evaluation_return_code,
@@ -344,7 +344,7 @@ class Executor:
         )
         if not evaluation_command:
             return -1, False, "", "private evaluator requires private_evaluation_command", workspace / contract.metric_file
-        private_root = Path(tempfile.mkdtemp(prefix="graphevolve-private-eval-"))
+        private_root = Path(tempfile.mkdtemp(prefix="graphevolve-private-eval-", dir=workspace.parent))
         try:
             shutil.copytree(private_source, private_root, dirs_exist_ok=True)
             for relative in contract.required_outputs:
@@ -427,8 +427,8 @@ class Executor:
         stage: str,
     ) -> tuple[int, bool, str, str, list[dict[str, Any]], str | None]:
         checkpoints: list[dict[str, Any]] = []
-        command_started = time.monotonic()
-        with tempfile.TemporaryDirectory(prefix="graphevolve-exec-") as temp_dir:
+        command_started = active_monotonic()
+        with tempfile.TemporaryDirectory(prefix="graphevolve-exec-", dir=workspace.parent) as temp_dir:
             stdout_path = Path(temp_dir) / "stdout.log"
             stderr_path = Path(temp_dir) / "stderr.log"
             with stdout_path.open("w", encoding="utf-8") as stdout_file, stderr_path.open(
@@ -460,7 +460,7 @@ class Executor:
                     stderr_text = stderr_path.read_text(encoding="utf-8", errors="replace")
                     current = {
                         "stage": stage,
-                        "elapsed_seconds": round(time.monotonic() - command_started, 3),
+                        "elapsed_seconds": round(active_monotonic() - command_started, 3),
                         "process_running": process.poll() is None,
                         "stdout_tail": cls._bounded_text(stdout_text, 5000),
                         "stderr_tail": cls._bounded_text(stderr_text, 5000),
@@ -478,7 +478,7 @@ class Executor:
                     return current
 
                 while process.poll() is None:
-                    now = time.monotonic()
+                    now = active_monotonic()
                     hard_deadline = (
                         command_started + hard_timeout_seconds
                         if hard_timeout_seconds is not None
@@ -506,7 +506,7 @@ class Executor:
                             process.wait(timeout=wait_for)
                         except subprocess.TimeoutExpired:
                             pass
-                    now = time.monotonic()
+                    now = active_monotonic()
                     if now - last_check >= check_interval_seconds and process.poll() is None:
                         checkpoint = snapshot()
                         checkpoints.append(checkpoint)

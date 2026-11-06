@@ -15,7 +15,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0", "ruff>=0.6"]
-benchmark = ["pandas>=2.0", "scikit-learn>=1.4", "scipy>=1.11"]
+benchmark = ["pandas>=2.0", "scikit-learn>=1.4", "scipy>=1.11", "psutil>=5.9"]
 
 [project.scripts]
 graphevolve = "graphevolve.cli:main"

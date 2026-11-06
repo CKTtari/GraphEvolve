@@ -77,6 +77,7 @@ def _compact_node(value: Any, *, include_change: bool = False) -> dict[str, Any]
         "card_id",
         "variant_id",
         "node_type",
+        "mutation_class",
         "origin",
         "origin_reason",
         "status",
@@ -89,6 +90,7 @@ def _compact_node(value: Any, *, include_change: bool = False) -> dict[str, Any]
         "traversal",
         "parent_variant_id",
         "metric",
+        "metrics",
         "wall_seconds",
         "priority",
         "relation_warning",
@@ -160,7 +162,10 @@ def _compact_node(value: Any, *, include_change: bool = False) -> dict[str, Any]
         }
         result["memory_graph_trace"]["edges"] = [
             {
-                key: _short(edge[key], 520)
+                key: ({k: v for k, v in _compact_node(edge[key], include_change=False).items()
+                       if k != "method_components"}
+                      if key == "target_change" and isinstance(edge[key], dict)
+                      else _short(edge[key], 520))
                 for key in ("source", "target", "relation", "edge_type", "reason", "direction", "target_change")
                 if key in edge
             }
@@ -371,10 +376,6 @@ def _compact_state(value: Any) -> dict[str, Any]:
         _compact_node(item, include_change=False)
         for item in (state.get("memory_context") or [])[:8]
     ]
-    result["prior_evidence_context"] = [
-        _compact_node(item, include_change=False)
-        for item in (state.get("prior_evidence_context") or [])[:6]
-    ]
     result["portfolio_context"] = [
         {
             key: _short(item.get(key), 360)
@@ -490,7 +491,9 @@ class ReflectionAgent:
             instruction = """This is the first research round. Do a strong initial design pass rather than a tiny local tweak. Read the task contract, data description, metric, execution limits, and any supplied history. Form a coherent first predictor plan that covers the most important representation, model, training, composition, and output decisions. Treat distinct representations or model families as potentially complementary until evidence separates them. When useful components may complement each other, consider a composition challenger and component-level controls; select the direction from task facts and evidence, without requiring a particular candidate type. At the same time, state the independent evidence that would tell us which parts deserve deeper work. The result must still be testable in one run: write one clear initial hypothesis, its complete comparison plan, adoption conditions, and fallback conditions. When the output schema already works, spend the initial design effort on substantive predictive choices rather than formatting-only or probability-postprocessing tweaks."""
         else:
             instruction = """Refine the current observation into one research question. State what evidence would answer it,
-how to compare alternatives, and what conditions lead to adoption or fallback. Later rounds should make changes more
+how to compare alternatives, and what conditions lead to adoption or fallback. When evidence does not identify a
+single promising direction, frame the question broadly enough to compare materially different executable paths;
+a narrow attribution question is appropriate when its expected value justifies the cost. Later rounds should make changes more
 evidence-driven and attributable than the initial design. Preserve an unmeasured alternative when it answers a concrete
 question, but do not interrupt a supported local line merely because another family has not been tried. Once the
 independent evaluator and execution checks have
@@ -510,14 +513,6 @@ promising local line, backtrack, or open a new direction; choose the balance fro
 mandatory novelty rule. A new label alone is not evidence, and a weaker exploratory result remains an archived
 stepping stone. Keep the best checkpoint available and state what observation would make you stay with or leave the
 current line."""
-        if state.prior_evidence_context:
-            instruction += """
-
-The context may contain prior_evidence_context from another completed project.
-Treat it as read-only comparative evidence, not as current-project graph state:
-do not reuse its IDs as code parents. Use it only to avoid forgetting a
-measured direction and decide whether the current question should test it again
-under the current task protocol."""
         user = _context(
             instruction,
             contract=contract,
@@ -618,9 +613,7 @@ newer branch. If a poor result should be retested from an older measured
 version, set parent_variant_id to that existing outcome node ID from
 graph_context, where traversal is marked backtrack_ancestor; otherwise leave
 it null. This is a deliberate directed backtrack and must not point to a
-proposal node or invent an ID. Any prior_evidence_context is read-only evidence
-from another project: it can suggest a direction, but its IDs cannot be used
-as parent_variant_id or evidence_parent_ids in this project. You own the semantic relation field: declare
+proposal node or invent an ID. You own the semantic relation field: declare
 ablate only when the research question intentionally removes a named
 component; declare deepen, combine, or explore when that is the experiment's
 meaning. The graph may flag a mismatch between the relation and component map,
@@ -655,7 +648,8 @@ evidence for that choice in the returned reason.""",
             """Select one feasible candidate index after reading the program-computed path priorities. The index is the
 original candidate index in each supplied row; do not use the row's position after sorting. Rows marked infeasible
 are not selectable. Explain how the method graph's family status, prior evidence, expected gain, information value,
-cost, and risk fit the current question and remaining budget. Consider an
+cost, and risk fit the current question and remaining budget. Compare a narrow diagnostic with unresolved alternatives
+in the archive, including what its result would change and the local work it costs. Consider an
 unmeasured family when its value is comparable to a repeatedly unproductive
 family, but keep a promising supported path eligible when the evidence justifies
 continuing it. Compare a repeatability experiment with other candidates using the specific
@@ -663,8 +657,7 @@ measured uncertainty it can resolve, its comparison protocol, and an explicit cl
 condition. Account for dataset and sampling differences when interpreting validation
 and independent-evaluation scores. When the comparison has answered its question,
 close that uncertainty and return to the available frontier. Do not select an index outside the
-supplied list. If prior_evidence_context is present, use it as read-only evidence
-from another project; do not select a historical ID as a current parent.""",
+supplied list.""",
             contract=contract,
             state=state,
             hypothesis=hypothesis,
@@ -698,28 +691,13 @@ unrelated parts of the predictor."""
         user = _context(
             f"""{edit_scope}
 
-Produce an executable edit plan for the selected experiment. The entrypoint_exists flag is the authoritative state
-of the current workspace: create the entrypoint only when it is absent. For a new file use a create edit with its full
-contents. For an existing file prefer replace with an exact, unique local snippet; use replace_symbol with a top-level
-function/class name when one complete symbol must change. Use rewrite only when the declared solution entrypoint
-genuinely needs a new complete implementation and this is the initial root candidate. Child candidates and all
-recovery steps must use replace or replace_symbol; the workspace rejects whole-file rewrites for them. Never use create for an existing file and never append a
-second program below an existing main guard. Do not edit protected or data files. Include the required solution
-entrypoint and keep the change focused on the research question. Before editing,
-reconcile protocol details stated in the ChangeRequest, including fold count,
-seed, n-gram range, calibration, and metric conventions. If two declarations
-conflict, do not silently choose one: surface the exact conflict in the plan
-and invariant_checks so the candidate can be replanned. Treat every
-required_invariant in the ChangeRequest as an acceptance check: explain in the
-    plan how the edit satisfies it, and list a concrete check for each one in
-    invariant_checks. For an independently evaluated task, implement only the
-    code-side portion of a metric invariant; the controller checks the private
-    metric after execution. Do not invent or print a private score. Do not
-silently change preprocessing, model family, validation, calibration, or
-inference components that are outside the declared change. State a test that
-should pass.
-If the task has no separate configuration file, a configuration experiment may
-change a small source-level constant; keep that edit local and explicit.""",
+Implement the selected question and its declared invariants in the current workspace. Create an absent
+entrypoint with its complete contents. For an existing file use an exact, unique replace, or replace_symbol
+when a whole function or class must change; keep unrelated behavior intact. Do not edit protected files or
+duplicate definitions. If the declared requirements conflict, explain the conflict instead of silently choosing.
+Give concise checks for the invariants and a concrete test. An independent evaluator owns the private metric:
+emit the required outputs without reading, predicting, or reporting its score. A source constant can be edited
+for a configuration change when there is no separate configuration file.""",
             contract=contract,
             change=change,
             repository_context=repo_context,
@@ -866,7 +844,9 @@ supposed to extend. List any removed parent component explicitly and check that
 the ChangeRequest relation and changed_factors authorize that removal.""",
             contract=contract,
             change=change,
-            plan=plan,
+            # The actual diff and current source already carry the edit text.
+            # Retain edit metadata without sending a third copy of the code.
+            plan=plan.model_dump(exclude={"edits": {"__all__": {"old_text", "new_text"}}}),
             actual_diff=diff,
             repository_context=repo_context,
             known_failures=known_failures or [],
@@ -987,7 +967,10 @@ question_status='resolved' when the declared comparison is answered, or
 'inconclusive' when repeating the same protocol would not add evidence. Use
 'open' or 'frontier' only when the next question requires a materially
 different experiment. A resolved or inconclusive question must not request a
-near-duplicate Evidence Agent follow-up.""",
+near-duplicate Evidence Agent follow-up. In the same response, populate
+reusable_conclusion with the measured finding and its uncertainty, and
+applicable_conditions with the conditions under which it applies. Do not
+invent evidence. These fields will be saved as the experiment memory.""",
             contract=contract,
             state=state,
             change=change,
@@ -1063,7 +1046,6 @@ def _context(
             "method_pool",
             "graph_context",
             "memory_context",
-            "prior_evidence_context",
             "portfolio_context",
         ):
             if isinstance(packed.get("state"), dict) and isinstance(packed["state"].get(key), list):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import os
 import re
 from dataclasses import dataclass
 from fnmatch import fnmatch
@@ -36,16 +37,15 @@ class RepoMap:
 
     def _scan(self) -> list[SourceFile]:
         entries: list[SourceFile] = []
-        for path in self.root.rglob("*.py"):
-            # Check only path components below the repository root.  Candidate
-            # workspaces commonly live under a parent directory named ``runs``
-            # (for example ``.../.graphevolve/.../runs/.../wt/...``); looking at
-            # ``path.parts`` would incorrectly discard the entire workspace and
-            # leave Coding/Repair agents with an empty repository context.
-            relative = path.relative_to(self.root)
-            if any(part in IGNORED_PARTS for part in relative.parts):
-                continue
-            entries.append(self._parse(path))
+        for directory, dirs, files in os.walk(self.root):
+            # Prune only below the workspace root; the workspace itself may
+            # legitimately live inside an ancestor directory named "runs".
+            dirs[:] = [name for name in dirs if name not in IGNORED_PARTS]
+            for name in sorted(files):
+                if not name.endswith(".py"):
+                    continue
+                path = Path(directory) / name
+                entries.append(self._parse(path))
         return entries
 
     def _parse(self, path: Path) -> SourceFile:

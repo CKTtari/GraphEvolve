@@ -56,9 +56,10 @@ for directed provenance.
 
 Agents receive a bounded working context, including measured metrics, graph
 relationships, short conclusions and current editable source. They can select
-an earlier measured version as the parent of a new branch. Read-only prior
-project cards can inform a fresh run, while its code lineage and graph IDs stay
-project-local.
+an earlier measured version from the same research as the parent of a new
+branch. Independent trials start with a fresh project and empty memory; they
+do not import earlier projects' code, candidates or experiment cards. Only an
+explicit resume of an existing session keeps that research's history.
 
 ## Selection and stopping
 

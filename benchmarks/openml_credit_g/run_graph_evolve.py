@@ -18,7 +18,7 @@ def main() -> None:
     parser.add_argument("--task", default="task")
     parser.add_argument("--state-dir", default="graphevolve_state")
     parser.add_argument("--model", required=True)
-    parser.add_argument("--api-key-env", default="LLM_API_KEY")
+    parser.add_argument("--api-key-env", default="GRAPHEVOLVE_LLM_API_KEY")
     parser.add_argument("--base-url", default=None)
     parser.add_argument("--budget-seconds", type=int, default=1800)
     parser.add_argument("--max-iterations", type=int, default=8)

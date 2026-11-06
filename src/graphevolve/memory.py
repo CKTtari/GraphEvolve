@@ -34,6 +34,7 @@ class MemoryCard(BaseModel):
     relation: str
     decision: str
     metric: float | None = None
+    metrics: dict[str, float] = Field(default_factory=dict)
     tags: list[str] = Field(default_factory=list)
     method_family: str = "unspecified"
     changed_factors: list[str] = Field(default_factory=list)
@@ -74,11 +75,15 @@ class MemoryGraph:
             "relation": card.relation,
             "decision": card.decision,
             "metric": card.metric,
+            "metrics": card.metrics,
             "tags": card.tags,
             "iteration": card.iteration,
             "title": card.title or (card.tags[0] if card.tags else ""),
             "question": card.question,
             "conclusion": card.conclusion,
+            "measured_facts": card.measured_facts,
+            "evidence": card.evidence,
+            "applicable_conditions": card.applicable_conditions,
             "mutation_class": card.mutation_class,
             "change_logic": card.change_logic,
             "method_components": card.method_components,

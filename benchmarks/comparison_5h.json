@@ -1,0 +1,20 @@
+{
+  "protocol": "matched-wall-clock-v1",
+  "budget_seconds": 7200,
+  "model": "deepseek-v4.1-flash",
+  "base_url": "https://yuzapi.fun/v1",
+  "api_key_env": "LLM_API_KEY",
+  "seed": 42,
+  "step_safety_cap": 500,
+  "cpu_ids": [0, 1],
+  "threads": 2,
+  "gpu_enabled": false,
+  "external_prior_evidence": false,
+  "online_memory": true,
+  "mlevolve_embedding_model": "BAAI/bge-base-en-v1.5",
+  "tasks": {
+    "spooky": "mle_bench_lite_spooky",
+    "insults": "mle_bench_lite_insults",
+    "nomad": "mle_bench_lite_nomad_official"
+  }
+}

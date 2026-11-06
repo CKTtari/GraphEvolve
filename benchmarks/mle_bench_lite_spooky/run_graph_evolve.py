@@ -19,7 +19,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--version", action="version", version=f"GraphEvolve v{__version__}")
     parser.add_argument("--model", default="gpt-6-luna")
-    parser.add_argument("--api-key-env", default="LLM_API_KEY")
+    parser.add_argument("--api-key-env", default="GRAPHEVOLVE_LLM_API_KEY")
     parser.add_argument("--base-url", default="https://yuzapi.fun/v1")
     parser.add_argument("--budget-seconds", type=int, default=18000)
     parser.add_argument("--max-iterations", type=int, default=20)
@@ -35,11 +35,6 @@ def main() -> None:
         "--session-id",
         default=None,
         help="resume an existing session instead of creating a new one",
-    )
-    parser.add_argument(
-        "--prior-project-id",
-        default=None,
-        help="optional completed project whose cards are read as prior evidence",
     )
     parser.add_argument("--state-dir", default="runs/graph_evolve_state")
     parser.add_argument("--dashboard-host", default="127.0.0.1")
@@ -75,7 +70,6 @@ def main() -> None:
         llm,
         session_id=args.session_id,
         project_id=args.project_id,
-        prior_project_id=args.prior_project_id,
     )
     server = None
     if not args.no_dashboard_server:
