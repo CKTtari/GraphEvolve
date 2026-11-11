@@ -1,4 +1,4 @@
-# GraphEvolve design · v0.18
+# GraphEvolve design · v0.40
 
 GraphEvolve performs artifact-level recursive self-improvement: the LLM
 iterates on research questions, implementations and experiment evidence. The
@@ -6,10 +6,18 @@ orchestration kernel and task permissions remain controlled by the project owner
 
 ## Research and implementation
 
-The serial controller runs Question → Method Graph → Coding → Execution →
-Assessment-Memory. A round selects one executable candidate. Other candidates
-stay in the project-wide method pool and can be revisited after new evidence.
-The pool is not expanded on every round when existing alternatives suffice.
+The production controller uses one research decision maker with query, probe,
+experiment, adjust and stop actions. It may investigate before coding, select an
+existing or newly proposed candidate, run a scoped test without a full score,
+revise its project research/context policy, or end the search. No fixed candidate
+count, mandatory pool growth or default round limit is imposed. The older serial
+role interface remains available for custom providers.
+
+An experiment selects one executable candidate. Other candidates stay in the
+project method pool; the decision maker can pause, retire or reopen unexecuted
+proposals with recorded reasons. Probes use the same implementation and repair
+services but bypass the private full evaluator. Scoped results never update the
+best full metric. Their code versions can become full experiments' parents.
 
 Candidates describe the question, method components, changed factors, code
 parent, evidence parents and conditions that implementation must preserve.
@@ -109,3 +117,19 @@ coordinate research; `path_graph.py` and `memory.py` organize evidence;
 The release number in `_version.py` supplies packaging, CLI and dashboard
 labels. Historical experiment IDs are identifiers, not release numbers, and
 are not rewritten during naming migrations.
+
+## Versioned research and context policy
+
+Project policy contains brief research guidance, the existing value formula's
+weights, and graph retrieval direction, edge types, depth, result limits and a
+bounded research-context capacity. The LLM may revise these via adjust; immutable
+policy artifacts retain the prior version and cited evidence. This scope excludes
+evaluator rules, task permissions and arbitrary controller source modification.
+
+Research context places the complete fixed task/action instructions first, then
+policy, current state, bounded method/memory paths, pending suggestions and the
+latest observation. Exact context packages are persisted. Directed BFS returns
+real edge traces; additional graph/file/artifact queries fetch needed details.
+The coding service keeps its separate tool-based execution context. Restarting
+a recorded session restores policy and completed action results and exposes
+incomplete action intents for an explicit recovery decision.

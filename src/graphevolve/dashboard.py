@@ -134,7 +134,7 @@ svg text { font-family:inherit; }
 <body>
 <header><h1>__BRAND__</h1><span class="project-name">__PROJECT__</span><strong id="runState" class="run-state" data-state="__RUN_STATE__" role="status">__RUN_LABEL__</strong><label>轮次 <select id="iteration"></select></label><button id="methodBtn">方法图</button><button id="memoryBtn">经验图</button><button id="allBtn">全部</button><span id="status"></span></header>
 <div id="runDetail"></div>
-<div class="layout"><main class="panel"><div class="toolbar"><span id="viewName">方法图</span><span>左键点击选择；按住左键拖动节点；空白处拖动画布；滚轮缩放。</span><span id="relationHint"></span><span class="zoom-controls"><button id="zoomOut" title="缩小">−</button><button id="zoomIn" title="放大">＋</button><button id="resetView">重置视图</button></span></div><svg id="canvas" viewBox="0 0 1200 700" preserveAspectRatio="xMidYMid meet"></svg><section id="scoreChart" class="chart-panel"></section><section id="candidatePanel" class="chart-panel"></section><div id="summary" class="cards"></div></main><aside class="panel"><h2>节点或边详情</h2><div id="details">选择一个节点或有向边</div></aside></div>
+<div class="layout"><main class="panel"><div class="toolbar"><span id="viewName">方法图</span><span>左键点击选择；按住左键拖动节点；空白处拖动画布；滚轮缩放。</span><span id="relationHint"></span><span class="zoom-controls"><button id="zoomOut" title="缩小">−</button><button id="zoomIn" title="放大">＋</button><button id="resetView">重置视图</button></span></div><svg id="canvas" viewBox="0 0 1200 700" preserveAspectRatio="xMidYMid meet"></svg><section id="scoreChart" class="chart-panel"></section><section id="actionPanel" class="chart-panel"></section><section id="candidatePanel" class="chart-panel"></section><div id="summary" class="cards"></div></main><aside class="panel"><h2>节点或边详情</h2><div id="details">选择一个节点或有向边</div></aside></div>
 <script>
 const DATA = __DATA__;
 const $ = id => document.getElementById(id);
@@ -254,6 +254,24 @@ function computeNodeColors(nodes,key){
   });
 }
 function nodeColor(n){return activeNodeColors.get(nodeId(n)) || 'rgb(210 220 235)';}
+function renderActionPanel(){
+  const box=$('actionPanel'); box.replaceChildren();
+  const events=DATA.events || [];
+  const actions=events.filter(e=>e.kind==='research_action_started');
+  if(!actions.length){box.hidden=true;return;} box.hidden=false;
+  const heading=document.createElement('h3');heading.textContent='研究动作';box.appendChild(heading);
+  const names={query:'查询',probe:'短试',experiment:'完整评测',adjust:'调整策略',stop:'结束'};
+  const done=new Map(events.filter(e=>e.kind==='research_action_finished').map(e=>[e.payload.action_id,e.payload]));
+  const counts={};for(const e of actions)counts[e.payload.action]=(counts[e.payload.action]||0)+1;
+  const summary=document.createElement('p');summary.className='chart-note';
+  summary.textContent=Object.entries(counts).map(([key,value])=>`${names[key]||key} ${value}`).join(' · ');box.appendChild(summary);
+  for(const event of actions.slice(-20)){
+    const p=event.payload, result=done.get(p.action_id), row=document.createElement('div');row.className='event';
+    const button=document.createElement('button');button.textContent=`动作 ${p.action_index||'?'} · ${names[p.action]||p.action} · ${result ? (result.status==='error'?'需调整':'已完成'):'执行中'}`;
+    button.onclick=()=>renderDetails('研究动作',names[p.action]||p.action,{...p,...result});row.appendChild(button);
+    const detail=document.createElement('div');detail.textContent=p.reason||'';row.appendChild(detail);box.appendChild(row);
+  }
+}
 function restorePositions(key, positions){
   try{
     const saved=JSON.parse(localStorage.getItem(positionStoragePrefix+'|'+key) || '{}');
@@ -576,7 +594,7 @@ function draw(){
     group.appendChild(title);
     const t=document.createElementNS('http://www.w3.org/2000/svg','text');t.setAttribute('x',p.x);t.setAttribute('y',p.y+4);t.setAttribute('class','node-text');t.textContent=label(n);group.appendChild(t);layer.appendChild(group);
     if(n.iteration!=null){
-      const r=document.createElementNS('http://www.w3.org/2000/svg','text');r.setAttribute('x',p.x);r.setAttribute('y',p.y+20);r.setAttribute('class','node-round');r.textContent=`${n.origin?'起点 · ':''}第${n.iteration}轮`;group.appendChild(r);
+      const r=document.createElementNS('http://www.w3.org/2000/svg','text');r.setAttribute('x',p.x);r.setAttribute('y',p.y+20);r.setAttribute('class','node-round');r.textContent=n.result_kind==='probe'?'短试':`${n.origin?'起点 · ':''}第${n.iteration}轮`;group.appendChild(r);
     }
   });
   applyTransform();
@@ -586,9 +604,12 @@ function draw(){
   const groups=[...new Set(nodes.map(groupKey))]; const legend=groups.map(g=>`<span>${g}</span>`).join(' · ');
   $('summary').innerHTML = `<div class="card"><b>节点</b><br>${nodes.length}</div><div class="card"><b>有向关系</b><br>${edges.length}</div><div class="card"><b>方法族</b><br>${groups.length}<br>${legend}</div>${eventHtml}`;
   renderScoreChart();
+  renderActionPanel();
   renderCandidatePanel();
 }
 const FIELD_LABELS={
+  result_kind:'结果类型', action_id:'研究动作 ID', action_index:'动作序号', action:'动作', policy_version:'策略版本',
+  result_id:'结果工件', resource_seconds:'复合预算消耗秒',
   id:'节点 ID', title:'标题', node_type:'节点类型', iteration:'研究轮次',
   parent_variant_id:'代码父版本', evidence_parent_ids:'证据父版本', method_family:'方法族',
   relation:'关系', edge_type:'边类型', direction:'方向', status:'状态', decision:'评估决定',
@@ -642,6 +663,7 @@ function showDetails(n, redraw=true){
   selectedNodeId=nodeId(n); selectedEdgeKey=null;
   renderDetails('节点', String(n.title || n.conclusion || n.method_family || label(n)), {
     id:nodeId(n), title:n.title, node_type:n.node_type, origin:n.origin, origin_reason:n.origin_reason, iteration:n.iteration,
+    result_kind:n.result_kind, action_id:n.action_id, policy_version:n.policy_version,
     parent_variant_id:n.parent_variant_id, evidence_parent_ids:n.evidence_parent_ids,
     method_family:n.method_family || n.method?.family, relation:n.relation,
     status:n.status, decision:n.decision, metric:n.metric, wall_seconds:n.wall_seconds, question:n.question,

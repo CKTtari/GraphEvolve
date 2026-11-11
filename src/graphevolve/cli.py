@@ -7,6 +7,8 @@ import json
 from pathlib import Path
 
 from ._version import __version__
+from .budget import TokenBudget
+from .clock import active_monotonic
 from .llm import OpenAICompatibleLLM
 from .orchestrator import GraphEvolve
 from .project import ProjectManager, resolve_state_root
@@ -56,11 +58,12 @@ def main() -> None:
         help="optional JSONL file containing prompts, typed responses and timings",
     )
     run.add_argument("--remaining-seconds", type=int, required=True)
+    run.add_argument('--equivalent-tokens-per-minute', type=float, default=30000)
     run.add_argument(
         "--max-iterations",
         type=int,
-        default=20,
-        help="maximum serial research turns; use 1 for a single turn",
+        default=None,
+        help="optional research-action limit; default uses the research budget and Agent stop",
     )
     run.add_argument("--parent-variant-id", default=None)
     run.add_argument("--trigger", default=None)
@@ -180,6 +183,7 @@ def main() -> None:
         )
         return
 
+    research_started = active_monotonic()
     llm = OpenAICompatibleLLM(
         model=args.model,
         api_key_env=args.api_key_env,
@@ -198,7 +202,10 @@ def main() -> None:
         return
 
     contract = _load_contract(args.contract)
-    if args.max_iterations == 1:
+    llm.token_budget = TokenBudget(args.equivalent_tokens_per_minute)
+    llm.resource_started = research_started
+    llm.resource_limit_seconds = args.remaining_seconds
+    if args.max_iterations == 1 and not getattr(llm, 'supports_research_actions', False):
         results = [
             trail.run_iteration(
                 contract,
@@ -214,6 +221,10 @@ def main() -> None:
             max_iterations=args.max_iterations,
             parent_variant_id=args.parent_variant_id,
         )
+    if not results:
+        print(json.dumps({'session_id': trail.session_id, 'status': trail.session.status,
+                          'completed_iterations': 0, 'message': 'Research actions completed without a full experiment.'}))
+        return
     result = results[-1]
     print(
         json.dumps(
@@ -223,8 +234,9 @@ def main() -> None:
                     result.completed_research for result in results
                 ),
                 "technical_attempts": sum(
-                    not result.completed_research for result in results
+                    not result.completed_research and not (result.run and result.run.result_kind == 'probe') for result in results
                 ),
+                "probes": sum(bool(result.run and result.run.result_kind == 'probe') for result in results),
                 "workspace": str(result.workspace),
                 "decision": result.assessment.decision
                 if result.assessment

@@ -1,6 +1,6 @@
 # GraphEvolve
 
-**v0.18 · Graph-guided autonomous experimentation**
+**v0.40 · Graph-guided autonomous experimentation**
 
 GraphEvolve lets an LLM propose a research question, choose an experiment,
 write or patch its code, run an independent evaluator, and decide what to try
@@ -13,19 +13,30 @@ runnable evaluator.
 
 ## Research loop
 
-    Task → Question → Method graph → Code → Execute → Record → Assess
+    Task + graphs → Research action → Observed evidence → Next action
 
-- **Question Agent** turns the task and measured history into a testable question.
-- **Method Graph Agent** proposes or revisits candidates and chooses one experiment.
-- **Coding Agent** creates the first solution, then applies local edits to the selected parent.
-- **Implementation Review** checks the actual code changes against the selected experiment.
-- **Assessment-Memory Agent** records results and decides whether to adopt, verify or defer.
-- **Repair Agent** fixes execution and implementation failures inside the same research round.
+The research decision maker chooses one action at a time:
 
-One selected experiment runs at a time. Repair and candidate replanning do not
-consume research rounds. The run ends at its total time budget, round limit,
-an explicit stop decision or the absence of an executable candidate. There is
-no automatic stop after a fixed number of non-improving rounds.
+- **query** reads allowed files, referenced artifacts or directed graph paths.
+- **probe** runs a scoped diagnostic, with optional coding and repair; a primary score is optional.
+- **experiment** implements one selected candidate and calls the independent task evaluator.
+- **adjust** revises project research guidance, advisory ranking weights or context retrieval, or pauses/reopens pending candidates.
+- **stop** ends research and retains the best valid full evaluation.
+
+Coding, implementation review and technical repair remain execution services.
+The decision maker owns questions, candidate selection and interpretation of evidence;
+it is not required to call separate planning and assessment roles in a fixed order.
+Legacy custom providers retain the earlier round interface.
+
+Probes preserve reusable code and scoped observations in both graphs. Only full
+valid evaluations update the incumbent and score curve. A candidate may branch
+from a probe or any earlier measured version in this project. Research and context
+policies have immutable versions, and each action records its policy and actual
+context. Task permissions, evaluator and budget accounting stay fixed.
+
+The default stop conditions are the composite research budget and an explicit
+Agent stop. An action limit is optional. API waiting is reported separately and
+excluded; local execution and weighted token usage consume the budget.
 
 ## Two directed graphs
 
@@ -88,7 +99,7 @@ environment variable of the same name. Alternatively, set the dedicated
 are launch-time settings; credentials are not saved in experiment artifacts.
 
 ```powershell
-python -m graphevolve run --contract .\task_contract.json --project-root .\graphevolve_state --project-id example --model your-model --base-url https://your-endpoint/v1 --remaining-seconds 18000 --max-iterations 20
+python -m graphevolve run --contract .\task_contract.json --project-root .\graphevolve_state --project-id example --model your-model --base-url https://your-endpoint/v1 --remaining-seconds 18000
 ```
 
 The task contract declares `workspace_template`, allowed data and editable paths,

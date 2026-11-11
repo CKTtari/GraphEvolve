@@ -35,7 +35,7 @@ from .llm import (
     StructuredLLM,
 )
 from .memory import BugMemory, BugRecord, ExperimentMemory, MemoryCard
-from .path_graph import ExperimentPathGraph, candidate_coverage_gap
+from .path_graph import ExperimentPathGraph, candidate_coverage_gap, method_signature
 from .portfolio import PortfolioManager, VariantProfile
 from .project import (
     CandidateRecord,
@@ -48,6 +48,8 @@ from .repository import RepoMap
 from .schemas import (
     AssessmentArtifact,
     CandidatePath,
+    CandidateProposalArtifact,
+    CandidateSelectionArtifact,
     ChangeRequestArtifact,
     HypothesisArtifact,
     ImplementationReviewArtifact,
@@ -346,6 +348,7 @@ class GraphEvolve:
         trigger: str | None = None,
         hypothesis_override: HypothesisArtifact | None = None,
         constraint_feedback: str | None = None,
+        change_override: ChangeRequestArtifact | None = None,
     ) -> IterationResult:
         iteration_started = self._budget_now()
         self._ensure_project_session(contract)
@@ -369,7 +372,14 @@ class GraphEvolve:
         # question agent is called only for a genuinely new research round or
         # after valid evidence changes the question.
         joint_plan = None
-        if (hypothesis_override is None and not constraint_feedback
+        if change_override is not None:
+            hypothesis_override = HypothesisArtifact(
+                observation='Selected by the autonomous research controller.',
+                hypothesis=change_override.research_question, evidence_needed=[],
+                comparison_plan=change_override.rationale,
+                adoption_condition='A valid complete evaluation improves the primary metric.',
+                fallback_condition='Retain the best checkpoint and return the observed result.')
+        if (change_override is None and hypothesis_override is None and not constraint_feedback
                 and getattr(self.choose.llm, 'supports_joint_research_planning', False)):
             joint_plan = self.choose.plan(contract, state, trigger)
         hypothesis = (joint_plan.hypothesis if joint_plan else
@@ -377,12 +387,13 @@ class GraphEvolve:
         hypothesis_id = self.store.put("hypothesis", hypothesis, [state_id])
         if joint_plan:
             self.store.put('research_plan', joint_plan, [state_id, hypothesis_id])
-        proposals = joint_plan.proposals if joint_plan else self.choose.propose(
+        proposals = (CandidateProposalArtifact(candidates=[change_override]) if change_override is not None else
+                     joint_plan.proposals if joint_plan else self.choose.propose(
             contract,
             state,
             hypothesis,
             constraint_feedback=constraint_feedback,
-        )
+        ))
         coverage_gap = candidate_coverage_gap(
             proposals.candidates,
             initial=state.iteration <= 1 and state.incumbent_metric is None,
@@ -392,12 +403,19 @@ class GraphEvolve:
         attached = self.graph.attach_proposals(
             graph_parent_variant_id, proposals.candidates, state.iteration,
             incumbent_metric=state.best_metric,
+            result_kind=contract.execution_mode,
         )
+        if change_override is not None and not attached:
+            attached = [(identifier, saved) for identifier, saved in self.graph.frontier_changes(limit=100000)
+                        if method_signature(saved) == method_signature(change_override)]
+        if change_override is not None and attached:
+            # Reuse graph identity while executing this action's exact declaration.
+            attached = [(attached[0][0], change_override)]
         # Existing unexecuted nodes remain in the same comparison set as new
         # proposals.  This is the project method pool: the LLM can revisit an
         # earlier direction when new evidence changes its priority.
         existing_ids = {proposal_id for proposal_id, _ in attached}
-        for proposal_id, change in self.graph.frontier_changes(limit=50):
+        for proposal_id, change in ([] if change_override is not None else self.graph.frontier_changes(limit=50)):
             if proposal_id not in existing_ids:
                 attached.append((proposal_id, change))
         if not attached:
@@ -470,7 +488,8 @@ class GraphEvolve:
             }
             for candidate, priority in ranked
         ]
-        feasible_ranked = [item for item in ranked_payload if item["graph_signal"]["feasible"]]
+        feasible_ranked = (ranked_payload if change_override is not None else
+                           [item for item in ranked_payload if item["graph_signal"]["feasible"]])
         if not feasible_ranked:
             raise BudgetExhausted(
                 "no candidate fits the remaining time after the finalization reserve"
@@ -506,7 +525,8 @@ class GraphEvolve:
             },
             [proposal_id],
         )
-        selection = self.choose.select(contract, state, hypothesis, selection_view)
+        selection = (CandidateSelectionArtifact(selected_index=0, reason='Selected in the research action.')
+                     if change_override is not None else self.choose.select(contract, state, hypothesis, selection_view))
         selected_row = next(
             (row for row in feasible_ranked if row["index"] == selection.selected_index),
             None,
@@ -695,6 +715,11 @@ class GraphEvolve:
             )
             self._write_handoff(result)
             return result
+        if contract.execution_mode == 'probe' and run.return_code == 0 and not run.timed_out:
+            from .research_actions import record_probe
+
+            return record_probe(self, contract, state, change, candidate, run, run_id,
+                                proposal_node_id, repair_ids, hypothesis)
         if run.return_code != 0 or run.timed_out or run.metric is None:
             self.projects.record_candidate(
                 self.project, candidate, status="deferred" if run.budget_exhausted else "failed", metric=run.metric
@@ -735,7 +760,15 @@ class GraphEvolve:
             return result
 
         try:
-            assessment = self.assess.assess(contract, state, change, run)
+            if change_override is None:
+                assessment = self.assess.assess(contract, state, change, run)
+            else:
+                assessment = AssessmentArtifact(
+                    decision='adopt' if self._metric_improves_incumbent(contract, run.metric) else 'defer',
+                    reason=f'Independent evaluation measured {contract.metric_name}={run.metric}.',
+                    reusable_conclusion=f'{change.title}: {contract.metric_name}={run.metric}.',
+                    applicable_conditions=[json.dumps(contract.evaluation_context, sort_keys=True) or contract.task_id],
+                    question_status='resolved')
         except Exception as exc:
             self._preserve_unassessed_run(
                 contract,
@@ -922,6 +955,7 @@ class GraphEvolve:
                     evaluation_context=contract.evaluation_context,
                     comparison=run.comparison,
                     implementation_summary=run.implementation_summary,
+                    action_id=change.action_id, policy_version=change.policy_version,
                 )
             )
         # A later assessment or memory call may fail after the outcome node
@@ -965,6 +999,7 @@ class GraphEvolve:
                     evaluation_context=contract.evaluation_context,
                     comparison=run.comparison,
                     implementation_summary=run.implementation_summary,
+                    action_id=change.action_id, policy_version=change.policy_version,
                     run_artifact_id=artifact_ids.get('run'),
                 )
             )
@@ -1251,6 +1286,8 @@ class GraphEvolve:
                         # Feed the existing coding report back into research.
                         # The proposal describes intent; the checked code may
                         # include legitimate details decided during execution.
+                        run.action_id = change.action_id
+                        run.policy_version = change.policy_version
                         run.implementation_summary = "Coding report (not metric evidence):\n" + plan.summary[:2500]
                         if current_plan_id != plan_id:
                             run.implementation_summary += "\nLatest technical repair:\n" + current_plan.summary[:700]
@@ -1270,7 +1307,7 @@ class GraphEvolve:
                             run,
                             [verify_id],
                         )
-                        if run.return_code == 0 and not run.timed_out and run.metric is not None:
+                        if run.return_code == 0 and not run.timed_out and (run.metric is not None or contract.execution_mode == 'probe'):
                             self.projects.checkpoint_candidate(self.project, candidate, contract)
                             if repair_step:
                                 self._record_bug(
@@ -1436,11 +1473,16 @@ class GraphEvolve:
         self,
         contract: TaskContract,
         total_seconds: int,
-        max_iterations: int = 20,
+        max_iterations: int | None = None,
         parent_variant_id: str | None = None,
     ) -> list[IterationResult]:
         """Run serial iterations until a stopping decision, budget exhaustion, or iteration limit."""
 
+        if getattr(self.question_agent.llm, 'supports_research_actions', False):
+            from .research_actions import run_actions
+
+            return run_actions(self, contract, total_seconds, max_iterations, parent_variant_id)
+        max_iterations = max_iterations if max_iterations is not None else 20
         self._ensure_project_session(contract)
         assert self.project is not None and self.session is not None
         history = self.projects.events(self.project, self.session.session_id, limit=100000)
@@ -1838,6 +1880,7 @@ class GraphEvolve:
                     evaluation_context=contract.evaluation_context,
                     comparison=run.comparison,
                     implementation_summary=run.implementation_summary,
+                    action_id=change.action_id, policy_version=change.policy_version,
                 )
             )
             self.graph.record_outcome(proposal_node_id, variant_id, "needs_evidence")
@@ -1872,6 +1915,7 @@ class GraphEvolve:
                     evaluation_context=contract.evaluation_context,
                     comparison=run.comparison,
                     implementation_summary=run.implementation_summary,
+                    action_id=change.action_id, policy_version=change.policy_version,
                     run_artifact_id=artifact_ids.get('run'),
                     tags=[change.title, change.mutation_class.value, change.relation, *memory.applicable_conditions],
                 )
@@ -1946,6 +1990,7 @@ class GraphEvolve:
                     evaluation_context=contract.evaluation_context,
                     comparison=run.comparison,
                     implementation_summary=run.implementation_summary,
+                    action_id=change.action_id, policy_version=change.policy_version,
                 )
             )
             self.graph.record_outcome(
@@ -1995,6 +2040,7 @@ class GraphEvolve:
                     evaluation_context=contract.evaluation_context,
                     comparison=run.comparison,
                     implementation_summary=run.implementation_summary,
+                    action_id=change.action_id, policy_version=change.policy_version,
                     run_artifact_id=artifact_ids.get('run'),
                     tags=[
                         change.title,
@@ -2044,6 +2090,7 @@ class GraphEvolve:
                     evaluation_context=contract.evaluation_context,
                     comparison=run.comparison,
                     implementation_summary=run.implementation_summary,
+                    action_id=change.action_id, policy_version=change.policy_version,
                 )
             )
             self.graph.record_outcome(proposal_node_id, variant_id, "stopped")
@@ -2078,6 +2125,7 @@ class GraphEvolve:
                     evaluation_context=contract.evaluation_context,
                     comparison=run.comparison,
                     implementation_summary=run.implementation_summary,
+                    action_id=change.action_id, policy_version=change.policy_version,
                     run_artifact_id=artifact_ids.get('run'),
                     tags=[change.title, change.mutation_class.value, "stopped"],
                 )
@@ -2127,6 +2175,7 @@ class GraphEvolve:
                 evaluation_context=contract.evaluation_context,
                 comparison=run.comparison,
                 implementation_summary=run.implementation_summary,
+                    action_id=change.action_id, policy_version=change.policy_version,
             )
         )
         self.graph.record_outcome(proposal_node_id, candidate.variant_id,

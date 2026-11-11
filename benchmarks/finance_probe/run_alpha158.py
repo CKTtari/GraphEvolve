@@ -125,7 +125,7 @@ def make_contract(prepared: Path, primary_metric: str = "rank_ic") -> TaskContra
     )
 
 
-def runtime_manifest(prepared: Path, model: str, budget_seconds: int, max_iterations: int,
+def runtime_manifest(prepared: Path, model: str, budget_seconds: int, max_iterations: int | None,
                      primary_metric: str = "rank_ic") -> dict:
     try:
         import psutil
@@ -159,7 +159,7 @@ def runtime_manifest(prepared: Path, model: str, budget_seconds: int, max_iterat
         if path.is_file():
             paths.append(path)
     sources = [root / "src" / "graphevolve" / name for name in
-               ("agents.py", "budget.py", "clock.py", "coding_tools.py", "evidence.py", "execution.py", "llm.py", "orchestrator.py", "path_graph.py", "memory.py", "project.py", "workspace.py", "schemas.py")]
+               ("agents.py", "budget.py", "clock.py", "coding_tools.py", "evidence.py", "execution.py", "llm.py", "orchestrator.py", "path_graph.py", "memory.py", "project.py", "workspace.py", "schemas.py", "research_actions.py")]
     sources.append(Path(__file__).resolve())
     if (prepared/'task/fixed_learner.json').is_file():
         paths.append(prepared/'task/fixed_learner.json')
@@ -188,7 +188,8 @@ def main() -> None:
     parser.add_argument("--reasoning-effort", choices=["low", "high", "max"], default="low")
     parser.add_argument("--budget-seconds", type=int, default=3600)
     parser.add_argument("--equivalent-tokens-per-minute", type=float, default=10000)
-    parser.add_argument("--max-iterations", type=int, default=10)
+    parser.add_argument("--max-iterations", type=int, default=None,
+                        help="Optional research-action limit; default uses the shared budget and Agent stop.")
     parser.add_argument("--cpu-affinity", nargs="+", type=int)
     parser.add_argument("--primary-metric", choices=["rank_ic", "net_total_return"], default="rank_ic")
     args = parser.parse_args()
@@ -197,7 +198,7 @@ def main() -> None:
     contract = make_contract(args.prepared, args.primary_metric)
     log = resolve_state_root(args.state_dir, args.project_id) / "projects" / args.project_id / "llm_calls.jsonl"
     role_effort = {role: args.reasoning_effort for role in (
-        'HypothesisArtifact', 'ResearchPlanArtifact', 'CandidateProposalArtifact', 'CandidateSelectionArtifact',
+        'ResearchActionArtifact', 'HypothesisArtifact', 'ResearchPlanArtifact', 'CandidateProposalArtifact', 'CandidateSelectionArtifact',
         'CodingToolTurn', 'ImplementationReviewArtifact', 'AssessmentArtifact')}
     llm = OpenAICompatibleLLM(args.model, args.api_key_env, args.base_url, log_path=log,
                               reasoning_effort_by_role=role_effort)

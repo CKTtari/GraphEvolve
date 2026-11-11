@@ -5,7 +5,7 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class MutationClass(StrEnum):
@@ -88,6 +88,7 @@ class TaskContract(BaseModel):
     protected_paths: list[str] = Field(default_factory=lambda: ["task_contract.json"])
     # Adapter-defined protocol/data identity; never a model-generated condition.
     evaluation_context: dict[str, str] = Field(default_factory=dict)
+    execution_mode: Literal['experiment', 'probe'] = 'experiment'
     # Adapter-owned facts from public inputs, not prior experiment outcomes.
     # Stable within a run and visible to every role before it chooses a method.
     public_context: dict[str, Any] = Field(default_factory=dict)
@@ -123,6 +124,11 @@ class TaskContract(BaseModel):
                 "Code may report public validation metrics, but must not print, "
                 "guess, or hard-code the private score."
             )
+        if self.execution_mode == 'probe':
+            context['metric_boundary'] = (
+                'This action runs only the declared scoped diagnostic command. '
+                'Report actual observations and required probe files. '
+                'The full evaluator is not invoked and a primary score is not required.')
         context["execution_policy"] = {
             "check_interval_seconds": self.execution_check_interval_seconds,
             "hard_timeout_seconds": self.execution_hard_timeout_seconds,
@@ -162,6 +168,8 @@ class HypothesisArtifact(BaseModel):
 
 
 class ChangeRequestArtifact(BaseModel):
+    action_id: str | None = None
+    policy_version: str | None = None
     title: str
     mutation_class: MutationClass
     relation: Literal["deepen", "ablate", "combine", "explore", "recover"] = "explore"
@@ -289,6 +297,9 @@ class EvaluationEvidence(BaseModel):
 
 
 class RunArtifact(BaseModel):
+    action_id: str | None = None
+    policy_version: str | None = None
+    result_kind: Literal['experiment', 'probe'] = 'experiment'
     command: list[str]
     return_code: int
     timed_out: bool
@@ -371,6 +382,9 @@ class PathNode(BaseModel):
     method: MethodDescriptor = Field(default_factory=MethodDescriptor)
     evaluation_context: dict[str, str] = Field(default_factory=dict)
     comparison: dict[str, Any] = Field(default_factory=dict)
+    result_kind: Literal['experiment', 'probe'] = 'experiment'
+    action_id: str | None = None
+    policy_version: str | None = None
 
 
 class CandidatePath(BaseModel):
@@ -430,3 +444,82 @@ class ValueWeights(BaseModel):
         if iteration <= max(0, exploration_rounds):
             return cls(alpha=0.85, beta=1.25, gamma=0.90, delta=1.00)
         return cls(alpha=1.25, beta=0.95, gamma=1.00, delta=1.10)
+
+
+class ContextPolicy(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    method_limit: int = Field(default=6, ge=1, le=24)
+    memory_limit: int = Field(default=4, ge=0, le=16)
+    depth: int = Field(default=2, ge=0, le=6)
+    direction: Literal['ancestors', 'descendants', 'both'] = 'both'
+    edge_types: list[Literal['lineage', 'evidence', 'related', 'execution', 'candidate', 'replan', 'similarity']] = Field(
+        default_factory=lambda: ['lineage', 'evidence'])
+    context_characters: int = Field(default=40000, ge=8000, le=80000)
+
+
+class ResearchPolicy(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    guidance: str = Field(default='', max_length=4000)
+    weights: ValueWeights = Field(default_factory=ValueWeights)
+    context: ContextPolicy = Field(default_factory=ContextPolicy)
+
+
+class ContextQuery(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    kind: Literal['methods', 'memory', 'artifact', 'file']
+    ids: list[str] = Field(default_factory=list, max_length=24)
+    query: str = Field(default='', max_length=1000)
+    direction: Literal['ancestors', 'descendants', 'both'] = 'both'
+    edge_types: list[str] = Field(default_factory=lambda: ['lineage', 'evidence'])
+    depth: int = Field(default=2, ge=0, le=6)
+    limit: int = Field(default=8, ge=1, le=24)
+    path: str | None = None
+    offset: int = Field(default=1, ge=1)
+    lines: int = Field(default=80, ge=1, le=200)
+
+
+class ProbeSpec(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    requires_implementation: bool = True
+    command: list[str] = Field(min_length=1)
+    scope: str = Field(min_length=1, max_length=2000)
+    observation: str = Field(min_length=1, max_length=2000)
+    required_outputs: list[str] = Field(default_factory=list)
+
+
+class CandidateUpdate(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    candidate_id: str
+    status: Literal['active', 'paused', 'retired']
+    reason: str = Field(min_length=1, max_length=1500)
+
+
+class ResearchActionArtifact(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    action: Literal['query', 'probe', 'experiment', 'adjust', 'stop']
+    reason: str = Field(min_length=1, max_length=3000)
+    candidates: list[ChangeRequestArtifact] = Field(default_factory=list, max_length=12)
+    selected_index: int | None = Field(default=None, ge=0)
+    candidate_id: str | None = None
+    query: ContextQuery | None = None
+    probe: ProbeSpec | None = None
+    policy: ResearchPolicy | None = None
+    candidate_updates: list[CandidateUpdate] = Field(default_factory=list, max_length=24)
+    evidence_ids: list[str] = Field(default_factory=list, max_length=24)
+
+    @model_validator(mode='after')
+    def validate_action(self) -> ResearchActionArtifact:
+        if self.action in {'probe', 'experiment'}:
+            if self.candidate_id is None and (self.selected_index is None or self.selected_index >= len(self.candidates)):
+                raise ValueError('execution needs an existing candidate_id or a valid selected_index')
+            if self.candidate_id is not None and self.selected_index is not None:
+                raise ValueError('choose an existing candidate or a supplied candidate, not both')
+        if self.action == 'probe' and self.probe is None:
+            raise ValueError('probe needs command, scope and observation')
+        if self.action == 'query' and self.query is None:
+            raise ValueError('query needs a ContextQuery')
+        if self.action == 'adjust' and self.policy is None and not self.candidate_updates:
+            raise ValueError('adjust needs a policy or candidate updates')
+        if self.action != 'adjust' and self.candidate_updates:
+            raise ValueError('candidate updates belong to an adjust action')
+        return self

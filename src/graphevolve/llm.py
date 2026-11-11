@@ -132,7 +132,7 @@ class StructuredLLM(Protocol):
 
 def _generation_schema(response_model: type[BaseModel]) -> dict:
     schema = response_model.model_json_schema()
-    if response_model.__name__ in {'CandidateProposalArtifact', 'ResearchPlanArtifact'}:
+    if response_model.__name__ in {'CandidateProposalArtifact', 'ResearchPlanArtifact', 'ResearchActionArtifact'}:
         # Legacy saved artifacts may omit descriptors. Newly generated methods
         # need them for graph identity; missing metadata is not narrow research.
         for name, fields in (('ChangeRequestArtifact', ['method']),
@@ -151,6 +151,7 @@ class OpenAICompatibleLLM:
     supports_implementation_review = True
     supports_coding_tools = True
     supports_joint_research_planning = True
+    supports_research_actions = True
     default_request_timeout_seconds = 300.0
 
     def __init__(

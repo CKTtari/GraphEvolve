@@ -277,6 +277,9 @@ def _compact_node(value: Any, *, include_change: bool = False) -> dict[str, Any]
         "condition_match",
         "evidence_use",
         "run_artifact_id",
+        "result_kind",
+        "action_id",
+        "policy_version",
     ):
         if key in value and value[key] not in (None, "", [], {}):
             result[key] = _short(value[key], 360)

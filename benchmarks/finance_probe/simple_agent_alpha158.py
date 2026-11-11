@@ -88,7 +88,7 @@ def run(args, *, llm=None, contract=None) -> list[dict]:
             raise BudgetExhausted('combined local and token budget exhausted')
 
     try:
-        while len(history) < args.max_iterations:
+        while args.max_iterations is None or len(history) < args.max_iterations:
             if remaining() <= engine._budget_reserve(contract, int(remaining())):
                 stop_reason = 'finalization_reserve'
                 break
@@ -208,7 +208,7 @@ def main() -> None:
     parser.add_argument('--reasoning-effort', choices=['low', 'high', 'max'], default='low')
     parser.add_argument('--budget-seconds', type=int, default=3600)
     parser.add_argument('--equivalent-tokens-per-minute', type=float, default=30000)
-    parser.add_argument('--max-iterations', type=int, default=20)
+    parser.add_argument('--max-iterations', type=int, default=None)
     parser.add_argument('--cpu-affinity', nargs='+', type=int)
     parser.add_argument('--primary-metric', choices=['rank_ic'], default='rank_ic')
     run(parser.parse_args())

@@ -61,6 +61,7 @@ class Verifier:
             and not contract.evaluation_command
             and not contract.private_evaluation_command
             and not contract.allow_self_reported_metric
+            and contract.execution_mode != 'probe'
         ):
             checks.append(
                 {
@@ -237,6 +238,15 @@ class Executor:
             stderr = f"{stderr}\nmissing required outputs: {', '.join(missing)}".strip()
 
         evaluation_return_code: int | None = None
+        if contract.execution_mode == 'probe':
+            return RunArtifact(
+                result_kind='probe', command=contract.run_command, return_code=return_code,
+                timed_out=timed_out, wall_seconds=active_monotonic() - started,
+                stdout=self._bounded_text(stdout), stderr=self._bounded_text(stderr),
+                output_files=outputs, execution_checkpoints=all_checkpoints,
+                termination_reason=termination_reason,
+                budget_exhausted=termination_reason == 'research budget deadline reached',
+            )
         evaluation_stdout = ""
         evaluation_stderr = ""
         if return_code == 0 and contract.private_evaluator_dir:

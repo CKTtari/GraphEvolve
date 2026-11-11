@@ -19,6 +19,9 @@ from pydantic import BaseModel, Field
 
 
 class MemoryCard(BaseModel):
+    result_kind: str = 'experiment'
+    action_id: str | None = None
+    policy_version: str | None = None
     card_id: str = Field(default_factory=lambda: uuid.uuid4().hex)
     created_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
     task_id: str
@@ -69,6 +72,9 @@ class MemoryGraph:
 
     def add(self, card: MemoryCard, *, persist: bool = True) -> None:
         node = {
+            "result_kind": card.result_kind,
+            "action_id": card.action_id,
+            "policy_version": card.policy_version,
             "card_id": card.card_id,
             "task_id": card.task_id,
             "variant_id": card.variant_id,

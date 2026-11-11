@@ -122,6 +122,7 @@ class ExperimentPathGraph:
         iteration: int,
         *,
         incumbent_metric: float | None = None,
+        result_kind: str = "experiment",
     ) -> list[tuple[str, ChangeRequestArtifact]]:
         """Put candidates into the graph before selection.
 
@@ -150,6 +151,7 @@ class ExperimentPathGraph:
             matching = [
                 (node_id, data) for node_id, data in self.graph.nodes(data=True)
                 if data.get("method_signature") == signature
+                and data.get("result_kind", "experiment") == result_kind
             ]
             measured = any(data.get("node_type") == "outcome" for _, data in matching)
             pending = next(((node_id, data) for node_id, data in matching
@@ -187,6 +189,7 @@ class ExperimentPathGraph:
             # changes its priority.
             if not change.repeat_reason and any(
                 data.get("method_signature") == signature
+                and data.get("result_kind", "experiment") == result_kind
                 and data.get("node_type") in {"proposal", "outcome"}
                 and (
                     data.get("status") != "replan_rejected"
@@ -215,6 +218,7 @@ class ExperimentPathGraph:
                 estimate_iteration=iteration,
                 status="proposed",
                 method_signature=signature,
+                result_kind=result_kind,
                 change_request=change.model_dump(mode="json"),
             )
             if parent_variant_id:
@@ -493,7 +497,7 @@ class ExperimentPathGraph:
         """Rehydrate unexecuted method nodes for a later path comparison."""
 
         measured_signatures = {
-            str(data.get("method_signature"))
+            (data.get("result_kind", "experiment"), str(data.get("method_signature")))
             for _, data in self.graph.nodes(data=True)
             if data.get("node_type") == "outcome" and data.get("method_signature")
         }
@@ -509,7 +513,7 @@ class ExperimentPathGraph:
             # frontier. This keeps historical alternatives visible without
             # spending rounds on an identical rerun.
             if (
-                method_signature(change) in measured_signatures
+                (row.get("result_kind", "experiment"), method_signature(change)) in measured_signatures
                 and not change.repeat_reason
             ):
                 continue
