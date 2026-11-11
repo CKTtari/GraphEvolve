@@ -31,9 +31,16 @@ def main() -> None:
                "rank_icir": float(daily.rank_ic.mean() / rank_sd) if rank_sd > 0 else 0.0,
                "scored_dates": len(daily), "unobserved_labels": int(labels.target.isna().sum()),
                "total_rows": len(labels)}
+    context_path = Path('evidence_context.json')
+    if context_path.is_file():
+        context = json.loads(context_path.read_text(encoding='utf8'))
+        metrics['_evidence'] = {'context': context, 'metric_name': 'rank_ic', 'aggregation': 'mean',
+                                'units': [{'unit_id': str(date), 'value': float(row.rank_ic),
+                                           'block': f'{pd.Timestamp(date).year}-Q{pd.Timestamp(date).quarter}'}
+                                          for date, row in daily.iterrows()]}
     Path(os.environ.get("GRAPHEVOLVE_METRIC_FILE", "metrics.json")).write_text(
         json.dumps(metrics, indent=2), encoding="utf-8")
-    print(json.dumps(metrics), flush=True)
+    print(json.dumps({k: v for k, v in metrics.items() if k != '_evidence'}), flush=True)
 
 
 if __name__ == "__main__":

@@ -15,6 +15,7 @@ from graphevolve.llm import (
     LLMDeadlineExceeded,
     LLMOutputValidationError,
     LLMRequestTimeout,
+    LLMTransientError,
     OpenAICompatibleLLM,
 )
 from graphevolve.memory import BugMemory, ExperimentMemory, MemoryCard
@@ -40,6 +41,7 @@ from graphevolve.schemas import (
     MutationClass,
     PathNode,
     RecoveryArtifact,
+    ResearchPlanArtifact,
     TaskContract,
     ValueWeights,
 )
@@ -110,6 +112,28 @@ def test_candidate_context_preserves_original_indices() -> None:
     rendered = _context("choose", context_limit=20_000, ranked_candidates=candidates)
     for index in range(30):
         assert f'"index":{index}' in rendered
+
+
+def test_research_context_bounds_ranked_neighborhoods_without_cutting_paths() -> None:
+    cards = [{"card_id": f"card-{i}", "variant_id": f"v-{i}",
+              "implementation_summary": 'Coding report: ' + 'x' * 1800 + ' includes raw and rank output columns',
+              "method_components": {f"component-{j}": "description " * 50 for j in range(15)},
+              "memory_graph_trace": {"path": ["ancestor", f"card-{i}"],
+                                     "edges": [{"source": "ancestor", "target": f"card-{i}",
+                                                "relation": "informed_by"}]}}
+             for i in range(8)]
+    rendered = _context('choose', context_limit=20000,
+                        state={"iteration": 8, "memory_context": cards},
+                        ranked_candidates=[{"index": i, "candidate": {"title": f"alternative-{i}"}}
+                                           for i in range(6)])
+    context = json.loads(rendered.split('Context:\n', 1)[1])
+    assert len(rendered.split('Context:\n', 1)[1]) <= 20000
+    assert [row['index'] for row in context['ranked_candidates']] == list(range(6))
+    first = context['state']['memory_context'][0]
+    assert first['card_id'] == 'card-0'
+    assert first['memory_graph_trace']['path'] == ['ancestor', 'card-0']
+    assert first['memory_graph_trace']['edges'][0]['relation'] == 'informed_by'
+    assert first['implementation_summary'].endswith('includes raw and rank output columns')
 
 
 def test_context_keeps_memory_profile_components_and_directed_trace() -> None:
@@ -251,6 +275,35 @@ def test_llm_keeps_schema_prefix_stable_and_sets_only_requested_role_effort() ->
     assert all(request["reasoning_effort"] == "low" for request in requests)
 
 
+@pytest.mark.parametrize('recovers', [True, False])
+def test_blank_provider_response_retries_without_schema_repair_context(monkeypatch, tmp_path, recovers) -> None:
+    requests = []
+    good = {'observation': 'none', 'hypothesis': 'test', 'evidence_needed': ['metric'],
+            'comparison_plan': 'same split', 'adoption_condition': 'improves', 'fallback_condition': 'otherwise'}
+
+    def create(**kwargs):
+        requests.append(kwargs)
+        content = json.dumps(good) if recovers and len(requests) == 3 else ' '
+        return SimpleNamespace(id='response-test', model='test', usage=None,
+                               choices=[SimpleNamespace(finish_reason='stop',
+                                                        message=SimpleNamespace(content=content))])
+
+    monkeypatch.setattr('graphevolve.llm.time.sleep', lambda _: None)
+    llm = OpenAICompatibleLLM.__new__(OpenAICompatibleLLM)
+    llm.model, llm.deadline, llm.log_path = 'test', None, tmp_path / 'calls.jsonl'
+    llm.client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    if recovers:
+        assert llm.complete('system', 'task', HypothesisArtifact).hypothesis == 'test'
+    else:
+        with pytest.raises(LLMTransientError, match='empty answer'):
+            llm.complete('system', 'task', HypothesisArtifact)
+    assert len(requests) == 3
+    assert all(row['messages'] == requests[0]['messages'] for row in requests)
+    log = [json.loads(line) for line in llm.log_path.read_text(encoding='utf8').splitlines()]
+    assert log[0]['response_metadata']['finish_reason'] == 'stop'
+    assert log[0]['response_metadata']['usage_reported'] is False
+
+
 def test_llm_request_timeout_is_bounded_before_research_deadline() -> None:
     requests = []
 
@@ -295,9 +348,10 @@ def test_transient_provider_error_retries_and_records_wait(monkeypatch) -> None:
     assert llm.api_wait_seconds >= 0
 
 
-def test_transient_connection_retried_for_structured_and_coding_calls(monkeypatch) -> None:
+@pytest.mark.parametrize("gateway_truncation", [False, True])
+def test_transient_connection_retried_for_structured_and_coding_calls(monkeypatch, gateway_truncation) -> None:
     import httpx
-    from openai import APIConnectionError
+    from openai import APIConnectionError, APIStatusError
 
     monkeypatch.setattr("graphevolve.llm.time.sleep", lambda _: None)
     request = httpx.Request("POST", "https://example.test")
@@ -307,6 +361,9 @@ def test_transient_connection_retried_for_structured_and_coding_calls(monkeypatc
         def create(_calls=calls, _coding=coding, **kwargs):
             _calls.append(kwargs)
             if len(_calls) == 1:
+                if gateway_truncation:
+                    raise APIStatusError('code=11101; unexpected EOF',
+                                         response=httpx.Response(400, request=request), body=None)
                 raise APIConnectionError(request=request)
             if _coding:
                 message = SimpleNamespace(content=None, tool_calls=[], model_dump=lambda **_: {"role": "assistant"})
@@ -326,6 +383,34 @@ def test_transient_connection_retried_for_structured_and_coding_calls(monkeypatc
         else:
             assert llm.complete("system", "request", CodePlanArtifact).summary == "ok"
         assert len(calls) == 2 and llm.api_wait_seconds >= 0
+        assert calls[0]['messages'] == calls[1]['messages']
+
+
+def test_gateway_retry_is_bounded_and_ordinary_bad_request_is_not_retried(monkeypatch) -> None:
+    import httpx
+    from openai import APIStatusError
+
+    monkeypatch.setattr("graphevolve.llm.time.sleep", lambda _: None)
+    request = httpx.Request("POST", "https://example.test")
+    for coding in (False, True):
+        for description, expected in (("invalid parameter", 1), ("11101 unexpected EOF", 3)):
+            calls = []
+
+            def create(**kwargs):
+                calls.append(kwargs)
+                raise APIStatusError(description, response=httpx.Response(400, request=request), body=None)
+
+            llm = OpenAICompatibleLLM.__new__(OpenAICompatibleLLM)
+            llm.model, llm.deadline, llm.log_path = "test", None, None
+            llm.api_wait_seconds, llm.request_timeout_seconds = 0.0, 30.0
+            llm.reasoning_effort_by_role = {}
+            llm.client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+            with pytest.raises(RuntimeError, match="HTTP 400"):
+                if coding:
+                    llm.coding_tool_turn([], [])
+                else:
+                    llm.complete("system", "request", CodePlanArtifact)
+            assert len(calls) == expected
 
 
 def test_research_clock_excludes_api_wait() -> None:
@@ -1013,6 +1098,93 @@ def test_path_graph_blends_llm_estimate_with_measured_history(tmp_path: Path) ->
     calibrated = graph.calibrate(candidate)
     assert calibrated.expected_gain > candidate.expected_gain
     assert calibrated.estimated_seconds < candidate.estimated_seconds
+    graph.record_resource_cost('observed', 180)
+    assert graph.calibrate(candidate).estimated_seconds > candidate.estimated_seconds
+    reloaded = ExperimentPathGraph(tmp_path / 'graph.json')
+    assert reloaded.graph.nodes['observed']['resource_seconds'] == 180
+
+
+def test_candidate_ranking_is_invariant_to_primary_metric_units(tmp_path: Path) -> None:
+    candidates = [CandidatePath(variant_id=str(i), title=str(i), relation='explore',
+                               expected_gain=gain, information_gain=information,
+                               estimated_seconds=20, failure_risk=0.1)
+                  for i, (gain, information) in enumerate([(0.0008, 0.8), (0.0, 0.9), (0.0015, 0.7)])]
+    graph = ExperimentPathGraph(tmp_path / 'graph.json')
+    first = graph.rank(candidates, 600, ValueWeights())
+    scale = graph.ranking_gain_scale
+    rescaled = [candidate.model_copy(update={'expected_gain': candidate.expected_gain*1000})
+                for candidate in candidates]
+    second = graph.rank(rescaled, 600, ValueWeights())
+    assert [candidate.variant_id for candidate, _ in first] == [candidate.variant_id for candidate, _ in second]
+    assert [score for _, score in first] == pytest.approx([score for _, score in second])
+    assert graph.ranking_gain_scale == pytest.approx(scale*1000)
+    assert graph.selection_signal(rescaled[0], 600)['metric_gain_scale'] == graph.ranking_gain_scale
+
+
+@pytest.mark.parametrize("maximize,reference,best", [(True, 0.2, 0.23), (False, 0.3, 0.27)])
+def test_pending_forecast_tracks_incumbent_and_can_be_refreshed(
+    tmp_path: Path, maximize: bool, reference: float, best: float,
+) -> None:
+    graph = ExperimentPathGraph(tmp_path / 'graph.json')
+    change = ChangeRequestArtifact(
+        title='unexecuted direction', mutation_class=MutationClass.IMPLEMENTATION,
+        research_question='does another representation improve prediction?', rationale='initial estimate',
+        expected_gain=0.05, information_gain=0.5, estimated_seconds=50,
+        method=MethodDescriptor(family='alternative', components={'features': 'new'},
+                                changed_factors=['representation']),
+    )
+    graph.add_node(PathNode(
+        variant_id='reference', title='earlier measured version', mutation_class=MutationClass.IMPLEMENTATION,
+        question='test', evidence_summary='measurement', metric=reference, status='adopted',
+    ))
+    proposal_id = graph.attach_proposals('reference', [change], 1, incumbent_metric=reference)[0][0]
+    graph.add_node(PathNode(
+        variant_id='best', title='measured', mutation_class=MutationClass.IMPLEMENTATION,
+        question='test', evidence_summary='measurement', metric=best, status='adopted',
+    ))
+    candidate = CandidatePath(variant_id=proposal_id, title=change.title, relation='explore',
+                              expected_gain=0.05, information_gain=0.5, estimated_seconds=50,
+                              failure_risk=0, method=change.method)
+    ranked, _ = graph.rank([candidate], 600, ValueWeights(), maximize_metric=maximize)[0]
+    assert ranked.expected_gain == pytest.approx(0.02)
+    assert graph.graph.nodes[proposal_id]['expected_gain'] == 0.05
+
+    # Refreshing a pending estimate reuses its identity and original lineage.
+    edges = list(graph.graph.edges)
+    updated = change.model_copy(update={'expected_gain': 0.004, 'rationale': 'new evidence'})
+    refreshed_id, refreshed = graph.attach_proposals('best', [updated], 2, incumbent_metric=best)[0]
+    assert refreshed_id == proposal_id
+    assert refreshed.parent_variant_id == 'reference'
+    assert list(graph.graph.edges) == edges
+    reloaded = ExperimentPathGraph(tmp_path / 'graph.json')
+    assert reloaded.graph.nodes[proposal_id]['iteration'] == 1
+    assert reloaded.graph.nodes[proposal_id]['estimate_iteration'] == 2
+    candidate = candidate.model_copy(update={'expected_gain': 0.004})
+    assert reloaded.rank([candidate], 600, ValueWeights(), maximize_metric=maximize)[0][0].expected_gain == 0.004
+
+
+def test_initial_forecast_does_not_become_incremental_gain_after_first_result(tmp_path: Path) -> None:
+    graph = ExperimentPathGraph(tmp_path / 'graph.json')
+    change = ChangeRequestArtifact(
+        title='initial alternative', mutation_class=MutationClass.IMPLEMENTATION,
+        research_question='initial design', rationale='no measured baseline', expected_gain=0.02,
+        method=MethodDescriptor(family='unmeasured', components={'features': 'alternative'}),
+    )
+    proposal_id = graph.attach_proposals(None, [change], 1)[0][0]
+    candidate = CandidatePath(variant_id=proposal_id, title=change.title, relation='explore',
+                              expected_gain=0.02, information_gain=0.6, estimated_seconds=60,
+                              failure_risk=0, method=change.method)
+    # A cold-start forecast has no comparison reference even before the first
+    # result. Arbitrary numerical optimism must not change its priority.
+    ranked, priority = graph.rank([candidate], 600, ValueWeights())[0]
+    assert ranked.expected_gain == 0
+    optimistic = candidate.model_copy(update={'expected_gain': 200.0})
+    assert graph.rank([optimistic], 600, ValueWeights())[0][1] == priority
+    assert graph.graph.nodes[proposal_id]['expected_gain'] == 0.02
+    graph.add_node(PathNode(variant_id='best', title='measured', mutation_class=MutationClass.IMPLEMENTATION,
+                            question='test', evidence_summary='measurement', metric=0.024, status='adopted'))
+    assert graph.rank([candidate], 600, ValueWeights())[0][0].expected_gain == 0
+    assert graph.frontier_changes()[0][0] == proposal_id
 
 
 def test_common_component_field_names_do_not_transfer_unrelated_scores(tmp_path: Path) -> None:
@@ -1116,7 +1288,7 @@ def test_path_graph_transfers_shared_factor_evidence_across_families(tmp_path: P
     assert calibrated.expected_gain > candidate.expected_gain
 
 
-def test_path_graph_prefers_unmeasured_family_after_repeated_regressions(tmp_path: Path) -> None:
+def test_unmeasured_family_is_context_not_an_automatic_priority_bonus(tmp_path: Path) -> None:
     graph = ExperimentPathGraph(tmp_path / "graph.json")
     graph.add_node(
         PathNode(
@@ -1164,8 +1336,14 @@ def test_path_graph_prefers_unmeasured_family_after_repeated_regressions(tmp_pat
             "method": MethodDescriptor(family="tree", components={"depth": "4"}, changed_factors=["depth"]),
         }
     )
-    ranked = graph.rank([repeated, fresh], 300, ValueWeights())
-    assert ranked[0][0].variant_id == "fresh"
+    repeated = repeated.model_copy(update={'failure_risk':0})
+    fresh = fresh.model_copy(update={'failure_risk':0})
+    ranked = graph.rank([repeated, fresh], 300, ValueWeights(), maximize_metric=False)
+    # These relations have no comparable change credit. Family history stays
+    # visible to the LLM instead of silently multiplying its estimates.
+    assert ranked[0][1] == pytest.approx(ranked[1][1])
+    assert graph.selection_signal(repeated,300,maximize_metric=False)['family_unproductive_count']==2
+    assert graph.selection_signal(fresh,300,maximize_metric=False)['family_outcome_count']==0
 
 
 def test_workspace_verifier_and_executor(tmp_path: Path) -> None:
@@ -1448,6 +1626,61 @@ class FakeLLM:
         raise AssertionError(f"unexpected response type: {response_model}")
 
 
+def test_five_rounds_persist_paired_evidence_and_feed_it_to_next_decision(tmp_path):
+    """Exercise the real executor, memory and graph without paid model/training runs."""
+    class EvolvingLLM(FakeLLM):
+        def __init__(self):
+            self.step = 0
+            self.compared_contexts = []
+
+        def complete(self, system, user, response_model):
+            if response_model is CandidateProposalArtifact:
+                self.step += 1
+                if self.step > 2:
+                    self.compared_contexts.append('whole_declared_change' in user)
+                return CandidateProposalArtifact(candidates=[ChangeRequestArtifact(
+                    title=f'change {self.step}-{i}', mutation_class=MutationClass.IMPLEMENTATION,
+                    research_question='test a measured change', allowed_files=['solution.py'],
+                    rationale='compare unchanged evaluation units', expected_gain=0.1,
+                    estimated_seconds=1,
+                    method=MethodDescriptor(family='test', components={'value': f'{self.step}-{i}'}))
+                    for i in range(4)])
+            if response_model is CodePlanArtifact:
+                return CodePlanArtifact(summary='change output', expected_test='independent evaluation', edits=[
+                    FileEdit(operation='create' if self.step == 1 else 'replace', path='solution.py',
+                             purpose='one changed value',
+                             old_text=None if self.step == 1 else str((self.step-1)/10),
+                             new_text=(f"open('predictions.csv','w').write('{self.step/10}')\n"
+                                       if self.step == 1 else str(self.step/10)))])
+            return super().complete(system, user, response_model)
+
+    public, private = tmp_path/'template', tmp_path/'private'
+    public.mkdir()
+    private.mkdir()
+    (private/'evaluate.py').write_text(
+        "import json\nv=float(open('predictions.csv').read())\n"
+        "json.dump({'score':v, '_evidence':{'context':{'protocol_id':'test'},'metric_name':'score',"
+        "'units':[{'unit_id':'a','block':'first','value':v-0.01},"
+        "{'unit_id':'b','block':'second','value':v+0.01}]}},open('metrics.json','w'))\n",
+        encoding='utf8')
+    contract = TaskContract(task_id='paired-test', description='test', workspace_template=str(public),
+        allowed_data_paths=[], run_command=[sys.executable, 'solution.py'],
+        private_evaluator_dir=str(private), private_evaluation_command=[sys.executable, 'evaluate.py'],
+        metric_name='score', required_outputs=['predictions.csv'], editable_paths=['solution.py'],
+        evaluation_context={'protocol_id': 'test'}, finalization_reserve_seconds=0)
+    llm = EvolvingLLM()
+    trail = GraphEvolve(tmp_path/'state', llm)
+    results = trail.run_research(contract, 120, 5)
+    assert len(results) == 5 and all(r.completed_research for r in results)
+    for result in results[1:]:
+        comparison = result.run.comparison
+        assert comparison['status'] == 'paired' and comparison['gain'] == pytest.approx(0.1)
+        card = trail.experiment_memory.for_variant(result.artifact_ids['variant'])
+        assert card.comparison == comparison and card.run_artifact_id == result.artifact_ids['run']
+        assert trail.graph.graph.nodes[card.variant_id]['comparison'] == comparison
+    assert llm.compared_contexts and all(llm.compared_contexts)
+
+
 def test_coding_clarification_revises_same_round_then_executes(tmp_path) -> None:
     class ClarifyThenImplement(FakeLLM):
         supports_coding_tools = True
@@ -1607,8 +1840,9 @@ class SemanticRetryFakeLLM(FakeLLM):
             context = json.loads(user.split("Context:\n", 1)[1])
             # Every review must see the complete delta from the original
             # parent, including changes made before the latest local repair.
-            assert "predictions.csv" in context["actual_diff"]
-            assert f"# marker {self.review_calls - 1}" in context["actual_diff"]
+            actual_diff = ''.join(segment['diff'] for segment in context['review_segment']['segments'])
+            assert "predictions.csv" in actual_diff
+            assert f"# marker {self.review_calls - 1}" in actual_diff
             assert context["change"]["mutation_class"] == "implementation"
             assert all("new_text" not in edit and "old_text" not in edit
                        for edit in context["plan"]["edits"])
@@ -1880,6 +2114,19 @@ def test_semantic_review_retries_until_recovery_succeeds(tmp_path: Path) -> None
     result = trail.run_iteration(contract, remaining_seconds=120)
     assert result.completed_research
     assert result.run is not None and result.run.metric == 0.8
+    variant_id = result.artifact_ids['variant']
+    report = result.run.implementation_summary
+    assert report.startswith('Coding report (not metric evidence):')
+    assert trail.graph.graph.nodes[variant_id]['implementation_summary'] == report
+    card = trail.experiment_memory.for_variant(variant_id)
+    assert card is not None and card.implementation_summary == report
+    assert trail.experiment_memory.graph.nodes[card.card_id]['implementation_summary'] == report
+    context = _context('next decision', state={'graph_context': [dict(trail.graph.graph.nodes[variant_id])],
+                                             'memory_context': [card.model_dump()]}, run=result.run)
+    payload = json.loads(context.split('Context:\n', 1)[1])
+    assert report in payload['run']['implementation_summary']
+    assert report in payload['state']['graph_context'][0]['implementation_summary']
+    assert payload['state']['memory_context'][0]['method_reference'] == variant_id
     assert llm.review_calls == 5
     assert llm.code_plan_calls == 5
     assert llm.seen_markers == [0, 1, 2, 3]
@@ -2102,7 +2349,8 @@ def test_valid_metric_survives_assessment_provider_failure(tmp_path: Path) -> No
     )
 
 
-def test_orchestrator_runs_a_full_adopted_iteration(tmp_path: Path) -> None:
+@pytest.mark.parametrize('planning', ['legacy', 'joint', 'resume'])
+def test_orchestrator_runs_a_full_adopted_iteration(tmp_path: Path, planning: str) -> None:
     template = tmp_path / "template"
     template.mkdir()
     (template / "evaluate.py").write_text(
@@ -2122,7 +2370,21 @@ def test_orchestrator_runs_a_full_adopted_iteration(tmp_path: Path) -> None:
         timeout_seconds=30,
         protected_paths=["evaluate.py", "metrics.json"],
     )
-    trail = GraphEvolve(tmp_path / "project", FakeLLM())
+    calls = []
+
+    class PlanningLLM(FakeLLM):
+        supports_joint_research_planning = planning != 'legacy'
+
+        def complete(self, system, user, response_model):
+            calls.append(response_model)
+            if response_model is ResearchPlanArtifact:
+                return ResearchPlanArtifact(
+                    hypothesis=super().complete(system, user, HypothesisArtifact),
+                    proposals=super().complete(system, user, CandidateProposalArtifact),
+                )
+            return super().complete(system, user, response_model)
+
+    trail = GraphEvolve(tmp_path / "project", PlanningLLM())
     original_verify = trail.verifier.verify
     verification_calls = []
 
@@ -2131,12 +2393,44 @@ def test_orchestrator_runs_a_full_adopted_iteration(tmp_path: Path) -> None:
         return original_verify(*args, **kwargs)
 
     trail.verifier.verify = verify_once
-    result = trail.run_iteration(contract, remaining_seconds=120)
+    hypothesis = FakeLLM().complete('', '', HypothesisArtifact) if planning == 'resume' else None
+    result = trail.run_iteration(contract, remaining_seconds=120, hypothesis_override=hypothesis)
     assert result.assessment is not None
     assert result.assessment.decision == "adopt"
     assert result.run is not None and result.run.metric == 0.8
     assert len(verification_calls) == 1
     assert any(node["status"] == "adopted" for node in trail.graph.latest_nodes())
+    if planning == 'joint':
+        assert calls[:2] == [ResearchPlanArtifact, CandidateSelectionArtifact]
+        assert HypothesisArtifact not in calls and CandidateProposalArtifact not in calls
+    elif planning == 'resume':
+        assert ResearchPlanArtifact not in calls and HypothesisArtifact not in calls
+        assert calls[0] is CandidateProposalArtifact
+
+
+def test_budget_interruption_does_not_call_recovery_or_penalize_the_method(tmp_path, monkeypatch):
+    from graphevolve.schemas import RunArtifact
+
+    template = tmp_path/'template'
+    template.mkdir()
+    contract = TaskContract(task_id='budget-interrupt', description='test', workspace_template=str(template),
+        allowed_data_paths=[], run_command=[sys.executable, 'solution.py'], metric_name='score',
+        allow_self_reported_metric=True)
+    trail = GraphEvolve(tmp_path/'project', FakeLLM())
+    monkeypatch.setattr(trail.executor, 'run', lambda *a, **kw: RunArtifact(
+        command=contract.run_command, return_code=-4, timed_out=True, wall_seconds=1,
+        stdout='', stderr='research budget deadline reached', budget_exhausted=True))
+
+    def unexpected_recovery(*args, **kwargs):
+        raise AssertionError('Budget interruption must not invoke an LLM repair diagnosis')
+
+    monkeypatch.setattr(trail.recovery, 'diagnose', unexpected_recovery)
+    results = trail.run_research(contract, total_seconds=120, max_iterations=5)
+    assert len(results) == 1 and results[0].resume_mode == 'budget'
+    assert not results[0].completed_research
+    outcomes = [n for n in trail.graph.latest_nodes() if n.get('node_type') == 'outcome']
+    assert outcomes and outcomes[0]['status'] == 'needs_evidence' and outcomes[0]['metric'] is None
+    assert trail.session.status == 'completed'
 
 
 def test_budget_deadline_stops_cleanly_after_valid_run(tmp_path: Path) -> None:
@@ -2212,6 +2506,9 @@ def test_dashboard_shows_brand_score_series_and_candidate_comparison(tmp_path: P
     assert "每轮主指标变化" in html
     assert "每轮候选方法排序" in html
     assert "__BRAND__" not in html
+    assert 'role="status">已结束</strong>' in html
+    assert 'data-state="completed"' in html
+    assert 'session.json' in html and 'syncRunStatus' in html
 
 
 def test_dashboard_is_available_immediately_after_session_creation(tmp_path: Path) -> None:
@@ -2477,6 +2774,20 @@ def test_project_candidate_can_be_adopted_and_reused(tmp_path: Path) -> None:
     )
     manager.set_incumbent(project, adopted.variant_id)
     assert manager.load_project("toy-primary").incumbent_commit == adopted.commit
+    # A measured, unadopted legacy branch must remain a real code parent.
+    (Path(child.workspace) / "solution.py").write_text("print('alternative')\n", encoding="utf-8")
+    (Path(child.workspace) / "generated-output.txt").write_text("not source", encoding="utf-8")
+    manager.record_candidate(project, child, status="deferred", metric=0.7)
+    grandchild = manager.create_candidate(project, session, contract, child.variant_id)
+    assert "alternative" in (Path(grandchild.workspace) / "solution.py").read_text(encoding="utf-8")
+    assert grandchild.parent_commit != adopted.commit
+    assert not (Path(grandchild.workspace) / "generated-output.txt").exists()
+    assert manager.load_project("toy-primary").incumbent_commit == adopted.commit
+    checkpointed = manager.get_candidate(project, child.variant_id)
+    assert checkpointed.commit == grandchild.parent_commit
+    # Adopting already frozen sources with untracked outputs must not try an empty commit.
+    manager.adopt_candidate(project, checkpointed, ["solution.py"], "promote frozen branch", 0.9)
+    assert manager.load_project("toy-primary").incumbent_commit == grandchild.parent_commit
     manager.update_session(project, session, status="paused", next_question="try a child")
     resumed = manager.start_session(project, session.session_id)
     assert resumed.status == "active"
@@ -2551,6 +2862,36 @@ def test_memory_graph_links_related_cards_and_exposes_profile(tmp_path: Path) ->
     )
 
 
+def test_memory_retrieval_keeps_anchored_path_before_lexical_matches(tmp_path: Path) -> None:
+    memory = ExperimentMemory(tmp_path / "memory")
+    memory.add(MemoryCard(task_id="task", session_id="s", variant_id="parent",
+                          question="earlier", conclusion="parent evidence", decision="evidence", relation="explore"))
+    memory.add(MemoryCard(task_id="task", session_id="s", variant_id="child", parent_variant_id="parent",
+                          question="current", conclusion="current evidence", decision="adopt", relation="deepen"))
+    memory.add(MemoryCard(task_id="task", session_id="s", variant_id="other",
+                          question="alpha beta gamma delta", conclusion="alpha beta gamma delta",
+                          decision="evidence", relation="explore"))
+    result = memory.search("task", "alpha beta gamma delta", limit=2, seed_variant_ids=["child"])
+    assert [row["variant_id"] for row in result] == ["child", "parent"]
+    assert result[1]["memory_graph_trace"]["edges"][0]["direction"] == "ancestor"
+
+
+def test_memory_retrieves_multiple_explicit_evidence_parents(tmp_path: Path) -> None:
+    memory = ExperimentMemory(tmp_path / "memory")
+    for variant in ("a", "b"):
+        memory.add(MemoryCard(task_id="task", session_id="s", variant_id=variant,
+                              question=variant, conclusion=f"evidence {variant}",
+                              decision="evidence", relation="explore"))
+    memory.add(MemoryCard(task_id="task", session_id="s", variant_id="child", parent_variant_id="a",
+                          evidence_parent_ids=["b"], question="combine", conclusion="combined",
+                          decision="evidence", relation="combine"))
+    result = memory.search("task", "unrelated query", limit=3, seed_variant_ids=["child"])
+    assert {row["variant_id"] for row in result} == {"a", "b", "child"}
+    for row in result:
+        if row["variant_id"] != "child":
+            assert row["memory_graph_trace"]["edges"][0]["direction"] == "ancestor"
+
+
 def test_experiment_memory_returns_relevant_cards(tmp_path: Path) -> None:
     memory = ExperimentMemory(tmp_path / "memory")
     memory.add(
@@ -2590,4 +2931,21 @@ def test_project_specific_key_precedes_shared_environment(tmp_path, monkeypatch)
     monkeypatch.setenv("LLM_API_KEY", "other-project-secret")
     assert llm._api_key_from_project("GRAPHEVOLVE_LLM_API_KEY") == "project-secret"
     assert llm._api_key_from_project("LLM_API_KEY") == "other-project-secret"
+
+
+def test_coding_request_trace_preserves_context_and_redacts_credentials(tmp_path, monkeypatch):
+    llm = object.__new__(OpenAICompatibleLLM)
+    llm.log_path = tmp_path / "llm_calls.jsonl"
+    llm.client = SimpleNamespace(api_key="local-test-credential")
+    monkeypatch.setenv("OTHER_API_KEY", "different-test-credential")
+    request = {"model": "test", "messages": [{"role": "user", "content":
+               "task local-test-credential different-test-credential"}], "tools": [{"name": "read"}]}
+    llm._log_coding_request("call-1", request)
+    text = (tmp_path / "coding_requests.jsonl").read_text(encoding="utf-8")
+    assert "local-test-credential" not in text
+    assert "different-test-credential" not in text
+    saved = json.loads(text)
+    assert saved["call_id"] == "call-1"
+    assert saved["request"]["tools"] == [{"name": "read"}]
+    assert saved["request"]["messages"][0]["content"] == "task [REDACTED] [REDACTED]"
 

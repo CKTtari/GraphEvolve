@@ -28,7 +28,7 @@ def main() -> None:
                 "excess_information_ratio", "mean_daily_turnover", "total_cost_fraction"):
         metrics[key] = portfolio[key]
     metric_path.write_text(json.dumps(metrics, indent=2), encoding="utf-8")
-    print(json.dumps(metrics), flush=True)
+    print(json.dumps({k: v for k, v in metrics.items() if k != '_evidence'}), flush=True)
 
 
 if __name__ == "__main__":

@@ -86,6 +86,11 @@ class TaskContract(BaseModel):
     allowed_dependencies: list[str] = Field(default_factory=list)
     editable_paths: list[str] = Field(default_factory=list)
     protected_paths: list[str] = Field(default_factory=lambda: ["task_contract.json"])
+    # Adapter-defined protocol/data identity; never a model-generated condition.
+    evaluation_context: dict[str, str] = Field(default_factory=dict)
+    # Adapter-owned facts from public inputs, not prior experiment outcomes.
+    # Stable within a run and visible to every role before it chooses a method.
+    public_context: dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("run_command")
     @classmethod
@@ -107,6 +112,7 @@ class TaskContract(BaseModel):
                 "max_repair_attempts",
                 "search_policy",
                 "exploration_rounds",
+                "timeout_seconds",
             }
         )
         if self.private_evaluator_dir or self.private_evaluation_command:
@@ -189,7 +195,7 @@ class CandidateProposalArtifact(BaseModel):
     duplicate methods.
     """
 
-    candidates: list[ChangeRequestArtifact] = Field(min_length=1)
+    candidates: list[ChangeRequestArtifact] = Field(default_factory=list)
     discovery_complete: bool = False
     discovery_reason: str = ""
 
@@ -197,6 +203,13 @@ class CandidateProposalArtifact(BaseModel):
 class CandidateSelectionArtifact(BaseModel):
     selected_index: int = Field(ge=0)
     reason: str
+
+
+class ResearchPlanArtifact(BaseModel):
+    """Consider concrete alternatives before recording the shared decision note."""
+
+    proposals: CandidateProposalArtifact
+    hypothesis: HypothesisArtifact
 
 
 class FileEdit(BaseModel):
@@ -231,6 +244,7 @@ class CodePlanArtifact(BaseModel):
     summary: str
     affected_interfaces: list[str] = Field(default_factory=list)
     invariant_checks: list[str] = Field(default_factory=list)
+    execution_checks: list[dict[str, Any]] = Field(default_factory=list)
     expected_test: str
     edits: list[FileEdit] = Field(min_length=1)
 
@@ -259,6 +273,21 @@ class VerificationResult(BaseModel):
     checks: list[dict[str, Any]]
 
 
+class EvaluationUnit(BaseModel):
+    unit_id: str
+    value: float = Field(allow_inf_nan=False)
+    block: str
+
+
+class EvaluationEvidence(BaseModel):
+    """Independent evaluator's aligned units for an arithmetic-mean metric."""
+
+    context: dict[str, str]
+    metric_name: str
+    aggregation: Literal["mean"] = "mean"
+    units: list[EvaluationUnit] = Field(min_length=1)
+
+
 class RunArtifact(BaseModel):
     command: list[str]
     return_code: int
@@ -276,7 +305,13 @@ class RunArtifact(BaseModel):
     metric_constraints_passed: bool | None = None
     output_files: list[str] = Field(default_factory=list)
     termination_reason: str | None = None
+    budget_exhausted: bool = False
+    incomplete_metrics: dict[str, float] = Field(default_factory=dict)
     execution_checkpoints: list[dict[str, Any]] = Field(default_factory=list)
+    evaluation_evidence: EvaluationEvidence | None = None
+    comparison: dict[str, Any] = Field(default_factory=dict)
+    # Coding report about realized components, distinct from measured evidence.
+    implementation_summary: str = ""
 
 
 class ExecutionDecisionArtifact(BaseModel):
@@ -318,6 +353,7 @@ class PathNode(BaseModel):
     mutation_class: MutationClass
     question: str
     change_logic: str = ""
+    implementation_summary: str = ""
     evidence_summary: str
     applicable_conditions: list[str] = Field(default_factory=list)
     metric: float | None = None
@@ -333,10 +369,13 @@ class PathNode(BaseModel):
         "abandoned",
     ]
     method: MethodDescriptor = Field(default_factory=MethodDescriptor)
+    evaluation_context: dict[str, str] = Field(default_factory=dict)
+    comparison: dict[str, Any] = Field(default_factory=dict)
 
 
 class CandidatePath(BaseModel):
     variant_id: str
+    parent_variant_id: str | None = None
     title: str
     relation: Literal["deepen", "ablate", "combine", "explore", "recover"]
     expected_gain: float = Field(ge=0.0)
@@ -345,6 +384,7 @@ class CandidatePath(BaseModel):
     failure_risk: float = Field(ge=0.0, le=1.0)
     evidence: list[str] = Field(default_factory=list)
     method: MethodDescriptor = Field(default_factory=MethodDescriptor)
+    evaluation_context: dict[str, str] = Field(default_factory=dict)
 
 
 class ValueWeights(BaseModel):

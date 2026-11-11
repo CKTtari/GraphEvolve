@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Preserve requests through connection-reset outages using visible, interruptible
+  API-only waiting; restore representation-loss checks in joint research planning
+  and distinguish cold-start information priorities from predictive quality.
+- Expose an on-demand finance component catalog with native estimator parameters
+  and fit signatures; add optional session operators, per-date normalization and
+  ranking-target/model primitives without selecting a fixed predictor.
+- Track research and engineering changes, validation and affected runs in
+  [EVOLUTION.md](EVOLUTION.md); this changelog remains the release summary.
+- Reduce coding tool context duplication, return nearby search evidence and
+  current-source hints for rejected exact patches, and expose read continuation ranges.
 - Remove cross-project card imports and the `--prior-project-id` option.
 - Require a fresh project for an independent trial and an existing session ID
   when explicitly resuming its research; reject implicit reuse of old history.

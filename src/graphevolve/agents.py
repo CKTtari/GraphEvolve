@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ast
 import json
+import re
 from typing import Any
 
 from .llm import StructuredLLM
@@ -16,13 +18,15 @@ from .schemas import (
     HypothesisArtifact,
     ImplementationReviewArtifact,
     RecoveryArtifact,
+    ResearchPlanArtifact,
     ResearchState,
     RunArtifact,
     TaskContract,
 )
 
 SYSTEM = """You are one role in GraphEvolve, an autonomous experiment system.
-Use only facts in the supplied context. Return one JSON object matching the requested schema.
+Ground claims about runs, data and available tools in supplied evidence. Use general domain knowledge to propose
+methods, distinguishing untested predictions from measured findings. Return one JSON object matching the requested schema.
 Do not claim a run happened unless it is present in the context. Keep code changes within the task contract."""
 
 
@@ -36,6 +40,149 @@ _DEFAULT_CONTEXT_LIMIT = 80_000
 
 class SourceContextTooLarge(ValueError):
     """Source cannot fit without hiding code needed for an exact patch."""
+
+
+def _review_packets(diff: str, sources: list[dict], parents: list[dict]) -> list[dict]:
+    """Bound each review by changed lines, with explicitly scoped source evidence."""
+    source_map = {row["path"]: row.get("content", "") for row in sources}
+    parent_map = {row["path"]: row.get("content", "") for row in parents}
+    packets = []
+    path, old_line, new_line = "", 0, 0
+    current: list[str] = []
+    header = ""
+
+    def flush():
+        if not current:
+            return
+        text = "".join(current)
+        identifiers = set(re.findall(r"\b[A-Za-z_]\w*\b", text))
+        evidence = []
+        for version, mapping, line in (("current", source_map, new_line), ("parent", parent_map, old_line)):
+            lines = mapping.get(path, "").splitlines()
+            start, end = max(0, line - 15), min(len(lines), line + 15)
+            excerpt = "\n".join(f"{i+1}: {lines[i]}" for i in range(start, end))[:5000]
+            dependencies = []
+            try:
+                tree = ast.parse(mapping.get(path, ""))
+                for node in tree.body:
+                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name in identifiers:
+                        dependencies.append({"name": node.name, "start": node.lineno, "end": node.end_lineno,
+                                             "signature": lines[node.lineno-1][:250]})
+            except SyntaxError:
+                pass
+            evidence.append({"version": version, "path": path, "excerpt": excerpt,
+                             "referenced_symbols": dependencies[:20]})
+        packets.append({"path": path, "diff": header + text, "nearby_evidence": evidence,
+                        "coverage": "Only this diff segment and the supplied excerpts; other code is unchanged or reviewed separately."})
+        current.clear()
+
+    diff_lines = diff.splitlines(keepends=True)
+    for index, line in enumerate(diff_lines):
+        if line.startswith("diff --git "):
+            flush()
+            path = line.rstrip().split(" b/", 1)[-1]
+            header = line
+        elif line.startswith('--- ') and index + 1 < len(diff_lines) and diff_lines[index + 1].startswith('+++ '):
+            flush()
+            header = line
+        elif line.startswith('+++ ') and index > 0 and diff_lines[index - 1].startswith('--- '):
+            target = line[4:].rstrip('\r\n').split('\t', 1)[0]
+            path = target.removeprefix('b/')
+            if path == '/dev/null':
+                old = diff_lines[index - 1][4:].rstrip('\r\n').split('\t', 1)[0]
+                path = old.removeprefix('a/')
+            header += line
+        elif line.startswith("@@"):
+            flush()
+            match = re.match(r"@@ -(\d+)(?:,\d+)? \+(\d+)", line)
+            if match:
+                old_line, new_line = map(int, match.groups())
+            header = f"file: {path}\n{line}"
+        else:
+            # Even a single generated long line is covered in bounded pieces.
+            for offset in range(0, len(line), 8000):
+                part = line[offset:offset+8000]
+                if sum(map(len, current)) + len(part) > 10000:
+                    flush()
+                current.append(part)
+            if not line.startswith("+"):
+                old_line += 1
+            if not line.startswith("-"):
+                new_line += 1
+    flush()
+    batches, batch, size = [], [], 0
+    for packet in packets:
+        packet_size = len(json.dumps(packet, ensure_ascii=False))
+        if batch and size + packet_size > 24000:
+            batches.append({"segments": batch})
+            batch, size = [], 0
+        batch.append(packet)
+        size += packet_size
+    if batch:
+        batches.append({"segments": batch})
+    return batches or [{"segments": []}]
+
+
+def _review_bindings(diff: str, sources: list[dict]) -> list[dict]:
+    """Fetch short definitions referred to by a repair, without whole-file replay."""
+    names = set(re.findall(r'\b[A-Za-z_]\w*\b', diff))
+    result, size = [], 0
+    for source in sources:
+        text = source.get('content', '')
+        try:
+            tree = ast.parse(text)
+        except SyntaxError:
+            continue
+        lines = text.splitlines()
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Assign, ast.AnnAssign)):
+                defined = {n.id for n in ast.walk(node) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                defined = {node.name}
+            else:
+                continue
+            if not defined & names:
+                continue
+            code = '\n'.join(lines[node.lineno - 1:node.end_lineno])
+            if len(code) > 1200:
+                # A main/class body is not a concise binding. Its signature
+                # alone would hide the definition needed for a decision.
+                continue
+            if size + len(code) > 6000 or len(result) >= 16:
+                return result
+            result.append({'path': source['path'], 'start': node.lineno,
+                           'end': node.end_lineno, 'code': code})
+            size += len(code)
+    return result
+
+
+def _review_dependencies(diff: str, sources: list[dict], changed_paths: set[str]) -> list[dict]:
+    """Expose small referenced definitions outside changed files, within a fixed budget."""
+    names = set(re.findall(r'\b[A-Za-z_]\w*\b', diff))
+    result, size = [], 0
+    for source in sources:
+        if source['path'].replace('\\', '/') in changed_paths:
+            continue
+        text = source.get('content', '')
+        try:
+            tree = ast.parse(text)
+        except SyntaxError:
+            continue
+        lines = text.splitlines()
+        for node in tree.body:
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) or node.name not in names:
+                continue
+            code = '\n'.join(lines[node.lineno - 1:node.end_lineno])
+            # Never present a truncated body as a complete definition. Large
+            # dependencies remain an explicitly named evidence gap for review.
+            if len(code) > 2600:
+                continue
+            if size + len(code) > 8000 or len(result) >= 12:
+                return result
+            result.append({'path': source['path'], 'symbol': node.name,
+                           'start': node.lineno, 'end': node.end_lineno, 'code': code})
+            size += len(code)
+    return result
 
 
 def _short(value: Any, limit: int) -> Any:
@@ -66,6 +213,22 @@ def _compact_method(value: Any) -> dict[str, Any]:
     }
 
 
+def _compact_edge(edge: dict[str, Any]) -> dict[str, Any]:
+    """Keep the path and measured delta without repeating every endpoint card."""
+    result = {key: _short(edge[key], 360) for key in (
+        'source','target','relation','edge_type','reason','direction','cited_as_evidence','evidence_kind'
+    ) if key in edge}
+    change = edge.get('target_change')
+    if isinstance(change, dict):
+        result['target_change'] = {key: _short(change[key], 240) for key in
+            ('iteration','title','changed_factors','change_logic') if key in change}
+    comparison = edge.get('comparison') or (change.get('comparison') if isinstance(change, dict) else None)
+    if isinstance(comparison, dict):
+        result['comparison'] = {key: comparison[key] for key in
+            ('status','gain','parent_variant_id','mixed_block_signs') if key in comparison}
+    return result
+
+
 def _compact_node(value: Any, *, include_change: bool = False) -> dict[str, Any]:
     """Keep graph identity, evidence and edge meaning while dropping blobs."""
 
@@ -92,7 +255,11 @@ def _compact_node(value: Any, *, include_change: bool = False) -> dict[str, Any]
         "metric",
         "metrics",
         "wall_seconds",
+        "resource_seconds",
         "priority",
+        "expected_gain",
+        "estimate_reference_metric",
+        "estimate_iteration",
         "relation_warning",
         "replan_reason",
         "candidate_adjustments",
@@ -106,10 +273,20 @@ def _compact_node(value: Any, *, include_change: bool = False) -> dict[str, Any]
         "source_project_id",
         "read_only",
         "relevance",
+        "evaluation_context",
+        "condition_match",
+        "evidence_use",
+        "run_artifact_id",
     ):
         if key in value and value[key] not in (None, "", [], {}):
             result[key] = _short(value[key], 360)
+    if "estimate_reference_metric" in value:
+        result["estimate_reference_metric"] = value["estimate_reference_metric"]
+    if value.get("implementation_summary"):
+        result["implementation_summary"] = _short(value["implementation_summary"], 3400)
     method = value.get("method") or value.get("method_descriptor")
+    if value.get('comparison'):
+        result['comparison'] = value['comparison']
     if method:
         result["method"] = _compact_method(method)
     for key in (
@@ -148,7 +325,7 @@ def _compact_node(value: Any, *, include_change: bool = False) -> dict[str, Any]
                 result["change_request"]["method"] = _compact_method(change["method"])
     if value.get("edge_trace"):
         result["edge_trace"] = [
-            _compact_node(edge, include_change=False)
+            _compact_edge(edge)
             if isinstance(edge, dict)
             else _short(edge, 300)
             for edge in value["edge_trace"][:8]
@@ -161,14 +338,7 @@ def _compact_node(value: Any, *, include_change: bool = False) -> dict[str, Any]
             if key in trace
         }
         result["memory_graph_trace"]["edges"] = [
-            {
-                key: ({k: v for k, v in _compact_node(edge[key], include_change=False).items()
-                       if k != "method_components"}
-                      if key == "target_change" and isinstance(edge[key], dict)
-                      else _short(edge[key], 520))
-                for key in ("source", "target", "relation", "edge_type", "reason", "direction", "target_change")
-                if key in edge
-            }
+            _compact_edge(edge)
             for edge in trace.get("edges", [])[:4]
         ]
     return result
@@ -210,6 +380,9 @@ def _compact_candidate(value: Any) -> dict[str, Any]:
             key: _short(signal.get(key), 360)
             for key in (
                 "feasible",
+                "estimate_reference_metric",
+                "gain_estimate_basis",
+                "estimate_iteration",
                 "family_status",
                 "novelty",
                 "unproductive_family",
@@ -258,7 +431,7 @@ def _compact_candidate(value: Any) -> dict[str, Any]:
     # Rationale is useful for selection, but full prose and evidence duplicates
     # the hypothesis and graph context.  Keep a short decision-facing excerpt.
     if candidate.get("rationale"):
-        result["rationale"] = _short(candidate["rationale"], 180)
+        result["rationale"] = _short(candidate["rationale"], 320)
     return result
 
 
@@ -271,6 +444,7 @@ def _compact_plan(value: Any) -> dict[str, Any]:
         if value.get(key) not in (None, "", [], {})
     }
     edits = value.get("edits") or []
+    result['execution_checks'] = (value.get('execution_checks') or [])[-3:]
     result["edits"] = []
     for edit in edits[:8]:
         if not isinstance(edit, dict):
@@ -292,7 +466,7 @@ def _compact_run(value: Any) -> dict[str, Any]:
     result = {
         key: _compact_log(value.get(key), 7000)
         if "stdout" in key or "stderr" in key
-        else _short(value.get(key), 700)
+        else _short(value.get(key), 3400 if key == "implementation_summary" else 700)
         for key in (
             "command",
             "return_code",
@@ -306,11 +480,14 @@ def _compact_run(value: Any) -> dict[str, Any]:
             "evaluation_stdout",
             "evaluation_stderr",
             "output_files",
+            "implementation_summary",
             "termination_reason",
         )
         if value.get(key) not in (None, "", [], {})
     }
     checkpoints = value.get("execution_checkpoints") or []
+    if value.get('comparison'):
+        result['comparison'] = value['comparison']
     if checkpoints:
         result["execution_checkpoints"] = [
             {
@@ -376,6 +553,23 @@ def _compact_state(value: Any) -> dict[str, Any]:
         _compact_node(item, include_change=False)
         for item in (state.get("memory_context") or [])[:8]
     ]
+    # A method has one full description in this request. Cards keep conclusions
+    # and provenance; the pool keeps alternatives rather than duplicating it.
+    described = {row.get('variant_id') or row.get('node_id') for row in result['graph_context']}
+    described.discard(None)
+    comparisons = {row.get('variant_id') or row.get('node_id') for row in result['graph_context']
+                   if row.get('comparison')}
+    result['method_pool'] = [row for row in result['method_pool']
+                            if row.get('node_type') != 'outcome'
+                            or (row.get('variant_id') or row.get('node_id')) not in described]
+    for card in result['memory_context']:
+        if card.get('variant_id') in described:
+            for field in ('implementation_summary', 'method_components', 'method'):
+                card.pop(field, None)
+            card['method_reference'] = card['variant_id']
+        if card.get('variant_id') in comparisons and card.get('comparison'):
+            card.pop('comparison')
+            card['comparison_reference'] = card['variant_id']
     result["portfolio_context"] = [
         {
             key: _short(item.get(key), 360)
@@ -476,7 +670,9 @@ def _shrink_strings(value: Any, limit: int = 2600) -> Any:
     if isinstance(value, list):
         return [_shrink_strings(item, limit) for item in value]
     if isinstance(value, dict):
-        return {key: _shrink_strings(item, limit) for key, item in value.items()}
+        return {key: item if key == "contract" else
+                _short(item, 3400) if key == "implementation_summary" and isinstance(item, str)
+                else _shrink_strings(item, limit) for key, item in value.items()}
     return value
 
 
@@ -488,13 +684,19 @@ class ReflectionAgent:
         self, contract: TaskContract, state: ResearchState, trigger: str | None = None
     ) -> HypothesisArtifact:
         if state.iteration <= 1 and state.incumbent_metric is None:
-            instruction = """This is the first research round. Do a strong initial design pass rather than a tiny local tweak. Read the task contract, data description, metric, execution limits, and any supplied history. Form a coherent first predictor plan that covers the most important representation, model, training, composition, and output decisions. Treat distinct representations or model families as potentially complementary until evidence separates them. When useful components may complement each other, consider a composition challenger and component-level controls; select the direction from task facts and evidence, without requiring a particular candidate type. At the same time, state the independent evidence that would tell us which parts deserve deeper work. The result must still be testable in one run: write one clear initial hypothesis, its complete comparison plan, adoption conditions, and fallback conditions. When the output schema already works, spend the initial design effort on substantive predictive choices rather than formatting-only or probability-postprocessing tweaks."""
+            instruction = """Frame the first research decision from the task's data, primary metric and budget.
+No method has been measured. State a testable question, useful comparison evidence, adoption and fallback conditions.
+Leave the concrete method choice to candidate proposal and selection; do not fix one implementation, representation
+or preprocessing choice for all candidates before comparing alternatives. Execution correctness is required by the
+contract, not a separate predictive research goal. Do not add mandatory score margins or validation requirements
+beyond the task contract."""
         else:
             instruction = """Refine the current observation into one research question. State what evidence would answer it,
 how to compare alternatives, and what conditions lead to adoption or fallback. When evidence does not identify a
 single promising direction, frame the question broadly enough to compare materially different executable paths;
-a narrow attribution question is appropriate when its expected value justifies the cost. Later rounds should make changes more
-evidence-driven and attributable than the initial design. Preserve an unmeasured alternative when it answers a concrete
+a narrow attribution question is appropriate when its answer would change the next method decision. The goal is a better
+predictor, not a complete explanation of the incumbent. Do not turn an assessment's suggested next question into a binding
+agenda: reconsider it against the task and available alternatives. Preserve an unmeasured alternative when it answers a concrete
 question, but do not interrupt a supported local line merely because another family has not been tried. Once the
 independent evaluator and execution checks have
 verified the interface and output invariants, further formatting, warning-reporting, or numerically equivalent hygiene
@@ -503,6 +705,11 @@ the research conclusion. Prefer a substantive predictive or validation question 
 output invariants. After repeated non-improving experiments that share changed
 factors, inspect whether the evidence supports a local continuation, a measured
 backtrack, or a new direction; do not treat any one of these as mandatory."""
+        instruction += ("\nOptimize the declared primary metric. Before pursuing an auxiliary metric, "
+                        "check whether the allowed code/output can affect it under the fixed evaluator; "
+                        "do not spend a research round trying to alter a frozen evaluation rule. "
+                        "The contract defines checkpoint acceptance. Use subgroup and auxiliary diagnostics to "
+                        "judge uncertainty and plan research, not as extra mandatory acceptance thresholds.")
         plateau_rounds = int(getattr(state, "plateau_rounds", 0) or 0)
         if plateau_rounds >= 2:
             instruction += f"""
@@ -522,9 +729,82 @@ current line."""
         return self.llm.complete(SYSTEM, user, HypothesisArtifact)
 
 
+def _research_view(state: ResearchState) -> dict[str, Any]:
+    """Decision working set from retrieved graph paths, not a second chronology.
+
+    Actual implementation reports outrank proposal prose as descriptions of
+    measured code. Cards retain interpretation and directed provenance separately.
+    The full graph and declarations remain in storage and the coding contract.
+    """
+    packed = _compact_state(state.model_dump(mode='json'))
+    result = {k: packed[k] for k in ('iteration', 'remaining_seconds', 'best_metric',
+              'incumbent_metric', 'incumbent_variant_id', 'plateau_rounds') if k in packed}
+    measured, pending, seen = [], [], set()
+    # A measured sibling can be retrieved solely by the memory graph. Do not
+    # discard its implementation just because it is outside the code ancestry.
+    card_methods = [{**row, 'node_type': 'outcome'} for row in packed['memory_context']
+                    if row.get('metric') is not None and row.get('implementation_summary')]
+    for row in [*packed['graph_context'], *packed['method_pool'], *card_methods]:
+        identifier = row.get('variant_id') or row.get('node_id')
+        if identifier in seen:
+            continue
+        seen.add(identifier)
+        keys = ('node_id', 'variant_id', 'iteration', 'parent_variant_id', 'evidence_parent_ids',
+                'context_role', 'edge_trace', 'status', 'title', 'relation')
+        entry = {k: row[k] for k in keys if k in row}
+        if row.get('node_type') == 'outcome' and row.get('metric') is not None:
+            entry.update({k: row[k] for k in ('metric', 'resource_seconds', 'implementation_summary') if k in row})
+            entry['declared_family'] = (row.get('method') or {}).get('family', row.get('method_family'))
+            if not row.get('implementation_summary'):
+                entry['declared_method_not_verified_implementation'] = row.get('method') or row.get('method_components')
+            comparison = row.get('comparison') or {}
+            entry['paired_evidence'] = {k: comparison[k] for k in
+                ('status', 'parent_variant_id', 'gain', 'mixed_block_signs', 'blocks',
+                 'credit_scope', 'interpretation') if k in comparison}
+            measured.append(entry)
+        elif row.get('node_type') == 'proposal' and row.get('status') in ('proposed', 'ranked', 'selected'):
+            method = row.get('method') or {}
+            entry['proposed_method'] = {'family': method.get('family'), 'components': {
+                k: _short(v, 180) for k, v in list((method.get('components') or {}).items())[:12]}}
+            entry['question'] = row.get('research_question') or row.get('question')
+            pending.append(entry)
+    result['measured_methods'] = measured[:14]
+    result['pending_methods_unmeasured'] = pending[:8]
+    result['memory_interpretations'] = []
+    for row in packed['memory_context']:
+        note = {k: row[k] for k in ('card_id', 'variant_id', 'conclusion', 'comparison_reference') if k in row}
+        note['applicable_conditions'] = [_short(v, 200) for v in (row.get('applicable_conditions') or [])[:4]]
+        trace = row.get('memory_graph_trace') or {}
+        note['edge_trace'] = [{k: edge[k] for k in ('source', 'target', 'edge_type', 'relation', 'direction') if k in edge}
+                              for edge in [*(row.get('edge_trace') or []), *trace.get('edges', [])][:8]]
+        result['memory_interpretations'].append(note)
+    return result
+
+
 class ChooseAgent:
     def __init__(self, llm: StructuredLLM) -> None:
         self.llm = llm
+
+    def plan(
+        self, contract: TaskContract, state: ResearchState, trigger: str | None = None,
+    ) -> ResearchPlanArtifact:
+        user = _context(
+            """You are an autonomous research programmer. Choose useful experiments to improve the primary metric.
+Use evidence to deepen a promising result or change direction. You control the research strategy, including
+representation and preprocessing. Usually two to four complete alternatives suffice; one runs this round.
+Existing pending methods may be reused; return no new methods when they suffice. Each alternative owns its question
+and intended additions/replacements/removals. After considering them, record a concise hypothesis decision note;
+it is not a prerequisite agenda, shared preprocessing requirement or extra score gate.
+Measured implementations and scores are facts; memory conclusions and candidate gain estimates are interpretations.
+Do not treat a joint-change loss as proof about an individual component or all larger designs.
+Use existing outcome IDs for code parents and evidence citations, keeping these distinct. Declare graph relations
+yourself; a measured repeat needs repeat_reason. Invariants specify only what the chosen comparison must preserve.
+Expected_gain means improvement over project-wide best in metric units (0=unknown without a reference),
+information_gain is 0..1 decision relevance, estimated_seconds includes local work and token-equivalent cost, not API
+waiting. Task constraints govern acceptance. The controller keeps the best checkpoint and archives unchosen methods.""",
+            contract=contract, research_context=_research_view(state), trigger=trigger,
+        )
+        return self.llm.complete(SYSTEM, user, ResearchPlanArtifact)
 
     def propose(
         self,
@@ -536,27 +816,24 @@ class ChooseAgent:
     ) -> CandidateProposalArtifact:
         initial = state.iteration <= 1 and state.incumbent_metric is None
         phase_instruction = (
-            """This is the initial design round. Explore broadly enough to produce a coherent strong starting
-predictor and several genuinely different, executable directions around it. Cover distinct method families when the
-contract supports them, such as representation/features, model family, training objective, calibration, or output
-handling. Include an integrated first candidate plus component-level candidates that can later be tested independently.
-If the candidate set contains multiple useful families or components, consider
-an explicit composition or fusion challenger, but do not assume that composition
-is always the right direction. Do not treat useful families as mutually
-exclusive without evidence. Return only as many candidates as add information;
-two to four is common, but one is acceptable when no other executable direction
-adds information. Do not pad the list with duplicates
-or cosmetic rewrites when the graph cannot support that breadth. Give substantive
-representation, model, objective, training, and composition alternatives
-priority over formatting-only changes when the output schema already works."""
+            """This is the initial design round: choose a useful starting method, not a mandatory warm-up.
+Propose a small set of complete executable alternatives from the task, data, available tools and budget. Each must
+stand on its own; shared interface work is not a prerequisite research experiment. Prefer a credible, useful starting
+method over either deliberate underperformance or unnecessary complexity. Combinations are allowed, not required.
+Explain the tradeoffs that could change the first choice; do not manufacture variants merely to fill the pool.
+Only one candidate will be implemented and measured this round. Without a measured reference, set expected_gain
+to 0 as an unknown placeholder, not an expected score or evidence of no benefit. Use the rationale to explain likely
+predictive value and uncertainty. Do not require isolation studies before a useful complete starting method."""
             if initial
             else
-            """This is a refinement round. Use the graph evidence to focus on a small set of high-value, attributable
- changes. Consider an unmeasured family, an explicit backtrack, or a controlled
+            """This is a refinement round. Use the graph evidence to propose a small set of changes with a plausible
+path to improving the primary metric. The parent's feature set and architecture are starting points, not limits.
+Consider an unmeasured family, an explicit backtrack, or a controlled
 change when it answers a visible question; otherwise deepen a recent supported improvement. Keep an executable alternative in the frontier when
 the evidence leaves a distinct family or factor untested. Merge existing pending candidates with new
 proposals and keep the comparison set small, usually two to four distinct executable choices; one is acceptable when
-no other choice adds information. Preserve a local refinement when it tests a concrete unresolved cause. A
+no other choice adds information. A diagnostic is useful when its possible answers would change the next design choice;
+it is not required before developing a stronger method. A
 local calibration improvement does not make all other representation families
 ineligible."""
         )
@@ -589,13 +866,35 @@ Expand the project method graph with a small set of executable method nodes. Ret
 methods that add a distinct implementation, configuration, composition, or
 recovery possibility. Usually two to four relevant choices are enough; one is
 acceptable when no other executable choice adds information; do not pad the
-batch merely to reach a count, and do not repeat a method already present in
-the supplied graph context. Each candidate must be tied to the current
-hypothesis and one graph relation. Separate configuration-only changes from
+batch merely to reach a count. You may return an existing unexecuted method to refresh its gain, information, cost,
+and risk estimates using current evidence; this updates the same graph node. Use the current hypothesis as a planning aid,
+not a restriction: a candidate may challenge its premise when the evidence suggests a better direction. State each
+candidate's executable research question and graph relation; the selected candidate defines what is implemented and tested.
+Separate configuration-only changes from
 composition, implementation, and recovery changes. For every candidate fill
 method.family, method.components, method.changed_factors, and method.target_scope
 so the program can compare it with related nodes. Give conservative estimates
-grounded in the supplied history. The program will attach each node, compute a
+grounded in the supplied history. Express expected_gain as improvement over the current project-wide best metric,
+in the primary metric's native units (not the expected final score or improvement over a weaker code parent),
+information_gain on a 0-to-1 decision-relevance scale: state in the rationale which unresolved
+judgment its possible results would change, citing relevant evidence when available.
+Use compatible measured comparisons to estimate benefit, not similarity alone.
+Read implementation_summary as the coding report of what the measured version actually contains, distinct from its
+original proposal and from evaluator evidence. Do not propose adding a component already present in that report
+unless the experiment explicitly changes it. For a child method, state what is added, replaced or removed and what
+parent outputs are retained; use required_invariants for any retention the comparison depends on.
+Decide these boundaries in the candidate: "may drop components if reported later" delegates the experiment design
+to coding and is not an explicit replacement decision. Name intended removals now, or retain the parent components.
+The current representation and preprocessing are revisable method choices, not task constraints. When results
+flatten, check whether a lossy transform discarded useful information before only adding more components to it.
+Candidate declarations must satisfy the task contract; do not restate an incompatible data rule as an invariant.
+An initial forecast without a measured reference becomes unknown incremental gain once results exist; refresh it
+if the method remains promising. Historical gain estimates are rebased against improvements to the best metric.
+An old failure is conditional; new complementary evidence can reopen a prior direction.
+When existing candidates suffice you may return an empty batch; they remain selectable.
+Express estimated_seconds as the full
+local plus token-equivalent experimental cost, including coding and review, excluding API wait.
+The program will attach each node, compute a
 path priority, and keep unselected nodes in the method pool. The current task
 may start with an empty method graph, so derive the first methods from the task
 and data contract rather than assuming a supplied predictor. Treat the method
@@ -611,7 +910,7 @@ deciding whether a direction is already sufficiently explored. The graph is
 directed: an edge points from an earlier method or candidate parent to the
 newer branch. If a poor result should be retested from an older measured
 version, set parent_variant_id to that existing outcome node ID from
-graph_context, where traversal is marked backtrack_ancestor; otherwise leave
+graph_context or the supplied archive; otherwise leave
 it null. This is a deliberate directed backtrack and must not point to a
 proposal node or invent an ID. You own the semantic relation field: declare
 ablate only when the research question intentionally removes a named
@@ -645,21 +944,23 @@ evidence for that choice in the returned reason.""",
         ranked_candidates: list[dict[str, Any]],
     ) -> CandidateSelectionArtifact:
         user = _context(
-            """Select one feasible candidate index after reading the program-computed path priorities. The index is the
-original candidate index in each supplied row; do not use the row's position after sorting. Rows marked infeasible
-are not selectable. Explain how the method graph's family status, prior evidence, expected gain, information value,
-cost, and risk fit the current question and remaining budget. Compare a narrow diagnostic with unresolved alternatives
-in the archive, including what its result would change and the local work it costs. Consider an
-unmeasured family when its value is comparable to a repeatedly unproductive
-family, but keep a promising supported path eligible when the evidence justifies
-continuing it. Compare a repeatability experiment with other candidates using the specific
-measured uncertainty it can resolve, its comparison protocol, and an explicit closure
-condition. Account for dataset and sampling differences when interpreting validation
-and independent-evaluation scores. When the comparison has answered its question,
-close that uncertainty and return to the available frontier. Do not select an index outside the
-supplied list.""",
+            """Select one feasible candidate with the best use of the remaining research budget toward the primary metric.
+Use the supplied original index, not row position. Program priorities and model estimates are advisory, not measurements.
+Compare predictive promise, relevant directed evidence, total cost/risk and information that would change a later choice.
+Judge the strongest executable design, not which candidate best matches the planning hypothesis: alternatives may
+challenge that hypothesis. Understanding every component is not a prerequisite for improving or combining methods.
+A diagnostic earns its cost through a consequential decision it resolves, not simply because attribution is incomplete.
+Support continuation, backtracking or another direction from evidence; new family names alone do not imply value,
+and a positive result alone does not establish that the design is strong. Old failures can become useful with new evidence.
+Without a measured reference, numerical gain is unknown: compare complete starting methods by domain plausibility
+and cost/risk rather than forcing a weak reference or isolated-family study. With all gains unknown, the advisory
+priority mostly reflects information/cost; it does not estimate predictive quality. Do not prefer a narrow design
+solely because it isolates a mechanism. Shared interface work is not a prerequisite
+research experiment. Check actual implementations before declaring one candidate dependent on measuring another.
+Distinguish code parents, cited evidence and similarity. Check protocol compatibility and keep the best measured
+checkpoint. Explain the decisive tradeoff; you may override advisory priorities. Return only an index in this list.""",
             contract=contract,
-            state=state,
+            research_context=_research_view(state),
             hypothesis=hypothesis,
             ranked_candidates=ranked_candidates,
         )
@@ -760,6 +1061,9 @@ just to silence the review. Put one concrete check per review issue in
         known_failures: list[dict[str, Any]] | None = None,
         initial_candidate: bool = False,
         parent_context: list[dict[str, str]] | None = None,
+        previous_review: ImplementationReviewArtifact | None = None,
+        repair_diff: str | None = None,
+        repair_parent_context: list[dict[str, str]] | None = None,
     ) -> ImplementationReviewArtifact:
         """Compatibility wrapper for callers of the earlier Coding API."""
 
@@ -772,6 +1076,9 @@ just to silence the review. Put one concrete check per review issue in
             known_failures=known_failures,
             initial_candidate=initial_candidate,
             parent_context=parent_context,
+            previous_review=previous_review,
+            repair_diff=repair_diff,
+            repair_parent_context=repair_parent_context,
         )
 
 
@@ -781,7 +1088,7 @@ class ImplementationReviewAgent:
     The Coding Agent writes and explains a patch. This role sees the applied
     diff and source context and can reject a patch that silently changed the
     tested factor. The deterministic ``Verifier`` remains the interface and
-    dependency check after this semantic gate.
+    dependency check before this semantic gate.
     """
 
     def __init__(self, llm: StructuredLLM) -> None:
@@ -797,6 +1104,9 @@ class ImplementationReviewAgent:
         known_failures: list[dict[str, Any]] | None = None,
         initial_candidate: bool = False,
         parent_context: list[dict[str, str]] | None = None,
+        previous_review: ImplementationReviewArtifact | None = None,
+        repair_diff: str | None = None,
+        repair_parent_context: list[dict[str, str]] | None = None,
     ) -> ImplementationReviewArtifact:
         # Lightweight test doubles and custom providers can opt out. They still
         # go through WorkspaceManager and Verifier; production providers opt in
@@ -807,53 +1117,80 @@ class ImplementationReviewAgent:
                 summary="implementation review disabled for this local provider",
                 checks=["static workspace verification remains enabled"],
             )
-        user = _context(
-            """Act as an independent implementation gate for one selected experiment. Read the selected research
-question, the declared required invariants, the Coding Agent plan, the cumulative diff from the original parent, and the current source
-context. Check that the code tests the requested factor, keeps the task interface and output schema intact, and does
-not silently substitute a fallback or data leak. If initial_candidate is true, there is no usable parent predictor:
-the complete first implementation and its model/vectorizer choices are in scope, so do not reject them merely because
-they were not enumerated as separate mutation factors. Still reject missing invariants, validation leakage, invalid
-outputs, or code that does not implement the selected method. If initial_candidate is false, preserve every unrequested
-parent component and reject a diff that changes more factors than the ChangeRequest declares. Removing a component is
-not automatically an ablation: when relation is ablate, the removed component must be named and all retained
-components and the comparison protocol must stay fixed; when relation is deepen, combine, or explore, a redesign may
-remove or replace a component only when the ChangeRequest's method map, changed_factors, rationale, and invariants
-explicitly describe that new method. Treat relation_warning as a prompt to resolve the ambiguity, not as permission to
-silently rewrite the research question. This review is not metric assessment and must not
-propose a new research question. If the independent evaluator owns the primary
-metric, verify that the solution emits valid predictions and implements the
-public comparison. Do not demand that solution code know, print, or compare
-the private score before evaluation, even when a declared invariant combines
-code-side and evaluator-side checks. Leave the evaluator-side comparison to
-the controller. If the selected candidate's own required invariants or method
-map contradict each other, require unavailable data, or require solution code
-to see a private evaluator result, source edits cannot repair that contract.
-In that case set passed=false, decision="replan", replan_required=true, and
-list exact candidate_adjustments: which declaration is impossible, what can
-be checked instead, and which research question and intended comparison must
-be kept. Do not silently change the research question or relabel an ablation.
-Do not use replan for an ordinary code bug: set passed=false,
-decision="repair", and give concrete source-level issues. A replan returns to
-candidate selection in the same research round; neither outcome counts as
-measured evidence. During technical repair, earlier patches remain in the current source and cumulative diff:
-judge the complete resulting implementation, not whether the latest small patch repeats every earlier change.
-Do not add requirements beyond the selected contract and required invariants. Set decision="pass" only when passed=true.
-The parent_context is immutable evidence of the code version this candidate was
-supposed to extend. List any removed parent component explicitly and check that
-the ChangeRequest relation and changed_factors authorize that removal.""",
-            contract=contract,
-            change=change,
-            # The actual diff and current source already carry the edit text.
-            # Retain edit metadata without sending a third copy of the code.
-            plan=plan.model_dump(exclude={"edits": {"__all__": {"old_text", "new_text"}}}),
-            actual_diff=diff,
-            repository_context=repo_context,
-            known_failures=known_failures or [],
-            initial_candidate=initial_candidate,
-            parent_context=parent_context or [],
+        instruction = """Review implementation of the selected experiment, not its research merit.
+Check the declared method and invariants, causal/validation separation, authorized changes, and prediction interface.
+First check that the candidate's declarations agree with the task contract. A candidate invariant cannot override
+a task constraint: return replan for a contradictory declaration, even when the code implements it faithfully.
+Trace index, mask and window transformations through helpers; preserving an index at the end does not prove that
+intermediate filtering preserved its time or row semantics.
+Report all visible concrete problems together, with file/symbol evidence and actionable corrections. Do not add
+requirements, invent missing data, demand the private evaluator score, or propose a different research question.
+For an ordinary code defect return passed=false, decision=repair. For contradictory declarations or unavailable
+required inputs return decision=replan, replan_required=true with exact candidate_adjustments preserving the
+question. Return decision=pass only when passed=true. Keep checks and explanations concise.
+Follow the changed execution/data flow once against the declared constraints. Do not re-derive model theory,
+compare alternative methods, or repeat syntax/dependency checks already handled by the deterministic verifier.
+Use supplied unchanged function definitions to resolve helper behavior instead of speculating about it.
+execution_checks contains controller-recorded tool results for this exact staged edit revision. Use them as scoped
+runtime evidence, checking what was actually exercised. A successful check does not establish untested invariants.
+For alleged library incompatibility, cite a supplied traceback or signature. If neither is available, identify the
+specific call to verify instead of declaring a guessed API limitation a blocking defect.
+When candidate invariants contradict each other (for example retaining parent behavior while globally changing its
+semantics), return replan with the conflicting clauses. Scope a repair to the declared change and task constraints.
+For a pass, state the decisive evidence briefly; for a failure, give concrete defects and minimal corrections.
+Each packet covers its diff segment plus nearby evidence; other segments are reviewed separately. Unshown code
+is not evidence of a removal. Identify exact missing symbols when the supplied evidence cannot establish a check."""
+        repair_mode = previous_review is not None and bool(repair_diff) and repair_parent_context is not None
+        if repair_mode:
+            instruction += """
+This is a repair review. The diff and parent excerpts compare the latest repair with the immediately
+preceding implementation. Check the changed stage against EVERY required invariant, then resolve prior issues.
+Prior checks can be incomplete: a corrected filter must satisfy all declared selection constraints, not just the
+single condition previously flagged. Reuse evidence about other unchanged stages, never a global pass judgment
+for the changed stage. Report new concrete defects too. Bindings supply relevant unchanged definitions."""
+        elif initial_candidate:
+            instruction += """
+This is the first implementation without a parent predictor. Model and preprocessing choices needed to
+implement the selected method are in scope; still enforce the task and declared invariants."""
+        else:
+            instruction += """
+This extends the immutable parent. Preserve unrequested components. An ablate relation must name the
+removed component and preserve retained ones; other redesigns must explicitly authorize replacements/removals
+through the method map, changed factors, rationale and invariants. Never silently relabel the experiment."""
+        reviews = []
+        packets = _review_packets(repair_diff if repair_mode else diff, repo_context,
+                                  repair_parent_context if repair_mode else (parent_context or []))
+        shared_scope = [{"batch": index + 1, "paths": sorted({s['path'] for s in packet['segments']})}
+                        for index, packet in enumerate(packets)]
+        changed_paths = {s['path'] for packet in packets for s in packet['segments']}
+        for index, packet in enumerate(packets):
+            packet_diff = '\n'.join(s['diff'] for s in packet['segments'])
+            user = _context(
+                instruction, contract=contract, change=change,
+                plan=plan.model_dump(exclude={"edits": {"__all__": {"old_text", "new_text"}}}),
+                shared_scope=shared_scope[:80],
+                batch_index=index + 1, total_batches=len(packets),
+                previous_checks=[{"summary": row.summary[:600], "issues": row.issues[:3]}
+                                 for row in reviews[-3:]],
+                review_segment=packet, known_failures=(known_failures or [])[-3:],
+                initial_candidate=initial_candidate,
+                review_scope='repair_delta' if repair_mode else 'cumulative_change',
+                previous_review=previous_review.model_dump(mode="json") if previous_review else None,
+                referenced_bindings=_review_bindings(repair_diff, repo_context) if repair_mode else None,
+                unchanged_dependencies=_review_dependencies(packet_diff, repo_context, changed_paths),
+            )
+            reviews.append(self.llm.complete(SYSTEM, user, ImplementationReviewArtifact))
+        replan = any(row.replan_required or row.decision == "replan" for row in reviews)
+        passed = all(row.passed for row in reviews) and not replan
+        return ImplementationReviewArtifact(
+            passed=passed, decision="replan" if replan else ("pass" if passed else "repair"),
+            replan_required=replan, scope_ok=all(row.scope_ok for row in reviews),
+            invariants_ok=all(row.invariants_ok for row in reviews),
+            summary="; ".join(row.summary for row in reviews),
+            checks=list(dict.fromkeys(item for row in reviews for item in row.checks)),
+            issues=list(dict.fromkeys(item for row in reviews for item in row.issues)),
+            candidate_adjustments=list(dict.fromkeys(item for row in reviews for item in row.candidate_adjustments)),
         )
-        return self.llm.complete(SYSTEM, user, ImplementationReviewArtifact)
 
 
 class ExecutionMonitorAgent:
@@ -943,6 +1280,23 @@ unmentioned components.""",
         return self.llm.complete(SYSTEM, user, RecoveryArtifact)
 
 
+def _assessment_state(state: ResearchState, change: ChangeRequestArtifact) -> ResearchState:
+    """Judge this result using its actual references, not the whole search frontier."""
+    anchors = {state.incumbent_variant_id, change.parent_variant_id, *change.evidence_parent_ids}
+    anchors.discard(None)
+    methods = {}
+    for row in [*state.graph_context, *state.method_pool]:
+        identifier = row.get('variant_id') or row.get('node_id')
+        if identifier in anchors:
+            methods.setdefault(identifier, row)
+    return state.model_copy(update={
+        'graph_context': list(methods.values()),
+        'memory_context': [row for row in state.memory_context if row.get('variant_id') in anchors],
+        'method_pool': [], 'path_hints': [], 'portfolio_context': [],
+        'memory_graph_context': {}, 'unresolved_questions': [],
+    })
+
+
 class AssessAgent:
     def __init__(self, llm: StructuredLLM) -> None:
         self.llm = llm
@@ -958,10 +1312,11 @@ class AssessAgent:
             """Assess a successfully measured run. Compare it with the project-wide
 incumbent and the relevant parent, while also considering information value and
 future path potential. Adopt only when the measured primary metric improves the
-incumbent and all declared constraints pass. A worse but informative or
+incumbent and the task contract's constraints pass; exploratory subgroup or auxiliary goals are diagnostics,
+not additional acceptance gates. A worse but informative or
 promising result should remain in the method graph as evidence or deferred
-work; it must not replace the incumbent. Choose 'evidence' when the next step
-should isolate uncertainty, 'defer' for a promising but currently inferior
+work; it must not replace the incumbent. Choose 'evidence' for a useful measured finding; it does not require a subsequent
+component-isolation experiment. Choose 'defer' for a promising but currently inferior
 result, and 'stop' only when no useful executable path remains. Set
 question_status='resolved' when the declared comparison is answered, or
 'inconclusive' when repeating the same protocol would not add evidence. Use
@@ -970,9 +1325,17 @@ different experiment. A resolved or inconclusive question must not request a
 near-duplicate Evidence Agent follow-up. In the same response, populate
 reusable_conclusion with the measured finding and its uncertainty, and
 applicable_conditions with the conditions under which it applies. Do not
-invent evidence. These fields will be saved as the experiment memory.""",
+invent evidence. Distinguish an observed improvement from an explanation of its cause;
+an expected mathematical consequence of a transformation does not distinguish competing causes.
+Keep next_question focused on an actionable improvement to the primary metric.
+Use the run's implementation_summary to distinguish actual implemented components from the original proposal.
+It is a coding report, not proof of predictive benefit; do not infer that a component is absent merely because the
+proposal omitted it. Evidence for a benefit still comes from the independent evaluator and measured comparisons.
+An auxiliary weakness should redirect research only when the permitted actions can affect it under
+the fixed task protocol. This packet contains the selected method's references, not the entire archive;
+do not infer that no other executable path exists from this scoped view. These fields will be saved as the experiment memory.""",
             contract=contract,
-            state=state,
+            state=_assessment_state(state, change),
             change=change,
             run=run,
         )
@@ -1070,16 +1433,33 @@ def _context(
                 value = packed[key]
                 compact[key] = value
         compact["context_notice"] = (
-            "Older graph details were compacted after reaching the prompt limit; "
+            "Lower-ranked graph details were omitted after reaching the prompt limit; "
             "use the supplied IDs and current repository files for the next decision."
         )
         packed = _shrink_strings(compact, 900)
+        # Lists of short fields can still exceed the limit after shortening
+        # individual strings. Retrieval already orders these neighborhoods;
+        # retain the strongest evidence and its complete directed trace rather
+        # than silently returning an oversized research prompt. Candidate
+        # indices and the selected experiment contract are never removed here.
+        serialized = json.dumps(packed, ensure_ascii=False, separators=(",", ":"))
+        state = packed.get("state")
+        while len(serialized) > prose_limit and isinstance(state, dict):
+            neighborhoods = [key for key in ("memory_context", "graph_context", "method_pool", "portfolio_context")
+                             if isinstance(state.get(key), list) and len(state[key]) > 1]
+            if not neighborhoods:
+                break
+            # Shrink the neighborhoods together: long evidence cards should
+            # not all disappear merely because candidate summaries are short.
+            largest = max(neighborhoods, key=lambda key: len(state[key]))
+            state[largest].pop()
+            serialized = json.dumps(packed, ensure_ascii=False, separators=(",", ":"))
     packed.update(protected)
     serialized = json.dumps(packed, ensure_ascii=False, separators=(",", ":"))
-    if protected and len(serialized) > context_limit:
+    if len(serialized) > context_limit:
         raise SourceContextTooLarge(
-            "Complete source, diff and required task context exceed the coding context budget; "
-            "source was not truncated."
+            "Required task context, source or diff exceed the context budget; "
+            "the task contract and source were not truncated."
         )
     return f"{instruction}\n\nContext:\n{serialized}"
 

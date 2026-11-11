@@ -9,6 +9,7 @@ from collections import Counter
 from collections.abc import Iterable
 from itertools import pairwise
 from pathlib import Path
+from statistics import median
 from typing import Any
 
 import networkx as nx
@@ -31,6 +32,7 @@ class ExperimentPathGraph:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.graph = nx.DiGraph()
+        self.ranking_gain_scale = 1.0
         if self.path.exists():
             self._load()
             self._enrich_edges()
@@ -79,6 +81,11 @@ class ExperimentPathGraph:
         for evidence_id in node.evidence_parent_ids:
             if evidence_id not in self.graph or self.graph.nodes[evidence_id].get("node_type") != "outcome":
                 continue
+            if self.graph.has_edge(evidence_id, node.variant_id):
+                # DiGraph has one edge per pair. Citation supplements ancestry;
+                # it must not replace the code-parent relation.
+                self.graph.edges[evidence_id, node.variant_id]["cited_as_evidence"] = True
+                continue
             self.graph.add_edge(
                 evidence_id,
                 node.variant_id,
@@ -113,6 +120,8 @@ class ExperimentPathGraph:
         parent_variant_id: str | None,
         changes: list[ChangeRequestArtifact],
         iteration: int,
+        *,
+        incumbent_metric: float | None = None,
     ) -> list[tuple[str, ChangeRequestArtifact]]:
         """Put candidates into the graph before selection.
 
@@ -136,6 +145,31 @@ class ExperimentPathGraph:
             )
             proposal_id = f"proposal-{iteration}-{index}-{uuid.uuid4().hex[:8]}"
             signature = method_signature(change)
+            # Reconsidering an unexecuted method may change its forecast, not
+            # its identity. Keep its original lineage and birth iteration.
+            matching = [
+                (node_id, data) for node_id, data in self.graph.nodes(data=True)
+                if data.get("method_signature") == signature
+            ]
+            measured = any(data.get("node_type") == "outcome" for _, data in matching)
+            pending = next(((node_id, data) for node_id, data in matching
+                            if data.get("node_type") == "proposal"
+                            and data.get("status") in {"proposed", "ranked"}), None)
+            if pending and not measured and not change.repeat_reason:
+                existing_id, data = pending
+                forecast = {key: getattr(change, key) for key in (
+                    "expected_gain", "information_gain", "estimated_seconds", "failure_risk", "rationale"
+                )}
+                if (any(data.get("change_request", {}).get(key) != value for key, value in forecast.items())
+                        or data.get("estimate_reference_metric") != incumbent_metric):
+                    data.update(forecast, estimate_reference_metric=incumbent_metric,
+                                estimate_iteration=iteration)
+                    data["change_request"].update(forecast)
+                    previous_parent = next((source for source in self.graph.predecessors(existing_id)
+                                            if self.graph.edges[source, existing_id].get("edge_type") == "candidate"), None)
+                    refreshed = ChangeRequestArtifact.model_validate(data["change_request"])
+                    attached.append((str(existing_id), refreshed.model_copy(update={"parent_variant_id": previous_parent})))
+                continue
             rejected_sources = [
                 node_id
                 for node_id, data in self.graph.nodes(data=True)
@@ -177,6 +211,8 @@ class ExperimentPathGraph:
                 information_gain=change.information_gain,
                 estimated_seconds=change.estimated_seconds,
                 failure_risk=change.failure_risk,
+                estimate_reference_metric=incumbent_metric,
+                estimate_iteration=iteration,
                 status="proposed",
                 method_signature=signature,
                 change_request=change.model_dump(mode="json"),
@@ -233,6 +269,9 @@ class ExperimentPathGraph:
                     continue
                 evidence_data = self.graph.nodes[evidence_id]
                 if evidence_data.get("node_type") != "outcome":
+                    continue
+                if self.graph.has_edge(evidence_id, proposal_id):
+                    self.graph.edges[evidence_id, proposal_id]["cited_as_evidence"] = True
                     continue
                 self.graph.add_edge(
                     evidence_id,
@@ -323,7 +362,7 @@ class ExperimentPathGraph:
             return
         if self.graph.has_edge(source, target):
             edge = self.graph.edges[source, target]
-            if edge.get("edge_type") in {"lineage", "candidate", "execution", "replan"}:
+            if edge.get("edge_type") in {"lineage", "candidate", "execution", "replan", "evidence"}:
                 return
             edge["relation"] = relation
             edge["weight"] = max(float(edge.get("weight", 0.0)), round(weight, 4))
@@ -365,6 +404,7 @@ class ExperimentPathGraph:
             "evidence_parent_ids": raw.get("evidence_parent_ids", data.get("evidence_parent_ids", [])),
             "repeat_reason": raw.get("repeat_reason"),
             "relation_warning": data.get("relation_warning", raw.get("relation_warning")),
+            "comparison": data.get("comparison", {}),
         }
 
     def method_pool(self, limit: int = 100) -> list[dict[str, Any]]:
@@ -536,15 +576,22 @@ class ExperimentPathGraph:
         if not variant_id or variant_id not in self.graph:
             return self._latest_context(query, limit)
 
-        rows: list[tuple[float, dict[str, Any]]] = []
-        reverse = self.graph.reverse(copy=False)
+        rows: list[tuple[float, dict[str, Any]]] = [
+            (100.0, self._row(variant_id, "active_method", 0))
+        ]
+        # Code ancestry and intellectual provenance are different traversals.
+        lineage_graph = nx.subgraph_view(
+            self.graph, filter_edge=lambda source, target:
+            self.graph.edges[source, target].get("edge_type") == "lineage"
+        )
+        reverse = lineage_graph.reverse(copy=False)
         for node_id, distance in nx.single_source_shortest_path_length(
             reverse, variant_id, cutoff=4
         ).items():
             if node_id == variant_id or self.graph.nodes[node_id].get("node_type") in {"proposal", "root"}:
                 continue
             try:
-                trace_path = nx.shortest_path(self.graph, node_id, variant_id)
+                trace_path = nx.shortest_path(lineage_graph, node_id, variant_id)
             except nx.NetworkXNoPath:
                 trace_path = [node_id, variant_id]
             rows.append(
@@ -564,18 +611,18 @@ class ExperimentPathGraph:
         # siblings.  This is the part that lets a decision move between two
         # logically connected methods without pretending they form one linear
         # parent-child chain.
-        for neighbour_id in set(self.graph.predecessors(variant_id)).union(
-            self.graph.successors(variant_id)
-        ):
-            edge = self.graph.get_edge_data(variant_id, neighbour_id) or self.graph.get_edge_data(neighbour_id, variant_id) or {}
-            if edge.get("edge_type") != "related":
+        neighbours = [(source, "incoming", edge) for source, _, edge in self.graph.in_edges(variant_id, data=True)]
+        neighbours += [(target, "outgoing", edge) for _, target, edge in self.graph.out_edges(variant_id, data=True)]
+        for neighbour_id, direction, edge in neighbours:
+            if edge.get("edge_type") not in {"related", "evidence"}:
                 continue
+            role = ("evidence_source" if direction == "incoming" else "informed_alternative") if edge.get("edge_type") == "evidence" else "related_method"
             rows.append(
                 (
-                    self._relevance(neighbour_id, query, 1) + 1.0,
+                    self._relevance(neighbour_id, query, 1) + (1.0 if direction == "incoming" else 0.3),
                     self._row(
                         neighbour_id,
-                        "related_method",
+                        role,
                         1,
                         edge_trace=self._edge_trace_between(variant_id, neighbour_id),
                     ),
@@ -646,14 +693,14 @@ class ExperimentPathGraph:
             return [
                 {
                     "relation": "explore",
-                    "reason": "No validated method exists yet; establish a runnable reference path.",
+                    "reason": "No method has been measured. Compare complete executable alternatives; shared interface work does not require a separate baseline experiment.",
                 }
             ]
         node = self.graph.nodes[variant_id]
         hints = [
             {
                 "relation": "deepen",
-                "reason": "Extend one supported component while keeping the rest comparable.",
+                "reason": "Develop a supported hypothesis with a coherent change; unchanged components make comparisons interpretable, not mandatory one-component steps.",
             },
             {
                 "relation": "ablate",
@@ -760,9 +807,10 @@ class ExperimentPathGraph:
         *,
         exploration_bonus: float = 0.0,
         plateau_pressure: float = 0.0,
+        metric_gain_scale: float = 1.0,
     ) -> float:
         value = (
-            weights.alpha * candidate.expected_gain
+            weights.alpha * candidate.expected_gain / max(metric_gain_scale, 1e-12)
             + weights.beta * candidate.information_gain
         )
         time_ratio = candidate.estimated_seconds / max(remaining_seconds, 1)
@@ -780,9 +828,24 @@ class ExperimentPathGraph:
         reserve_seconds: int = 0,
         plateau_rounds: int = 0,
     ) -> list[tuple[CandidatePath, float]]:
+        calibrated_candidates = [self.calibrate(self._current_forecast(candidate, maximize_metric),
+                                                maximize_metric) for candidate in candidates]
+        gains = [candidate.expected_gain for candidate in calibrated_candidates if candidate.expected_gain > 0]
+        for _, data in self.graph.nodes(data=True):
+            parent_id = data.get('parent_variant_id')
+            if data.get('node_type') != 'outcome' or data.get('metric') is None or parent_id not in self.graph:
+                continue
+            parent_metric = self.graph.nodes[parent_id].get('metric')
+            if parent_metric is not None:
+                gain = (float(data['metric'])-float(parent_metric)) * (1 if maximize_metric else -1)
+                if gain > 0:
+                    gains.append(gain)
+        # Raw metric deltas (e.g. RankIC 0.001) cannot be added directly to
+        # dimensionless information scores (e.g. 0.8) with unit weights.
+        # Record a robust within-task scale, preserving the original estimates.
+        self.ranking_gain_scale = median(gains) if gains else 1.0
         scored = []
-        for candidate in candidates:
-            calibrated = self.calibrate(candidate, maximize_metric)
+        for calibrated in calibrated_candidates:
             signal = self.selection_signal(
                 calibrated,
                 remaining_seconds,
@@ -790,35 +853,48 @@ class ExperimentPathGraph:
                 maximize_metric=maximize_metric,
                 plateau_rounds=plateau_rounds,
             )
-            adjusted = calibrated.model_copy(
-                update={
-                    "expected_gain": max(
-                        0.0,
-                        calibrated.expected_gain * signal["gain_multiplier"],
-                    ),
-                    "information_gain": max(
-                        0.0,
-                        calibrated.information_gain
-                        * signal["information_multiplier"],
-                    ),
-                }
-            )
             priority = (
                 self.priority(
-                    adjusted,
+                    calibrated,
                     remaining_seconds,
                     weights,
-                    exploration_bonus=(
-                        0.45 * float(signal.get("semantic_novelty", 0.0))
-                        + 0.15 * float(signal.get("uncertainty", 0.0))
-                    ),
-                    plateau_pressure=float(signal.get("plateau_pressure", 0.0)),
+                    metric_gain_scale=self.ranking_gain_scale,
                 )
                 if signal["feasible"]
                 else float("-inf")
             )
             scored.append((calibrated, priority))
         return sorted(scored, key=lambda pair: pair[1], reverse=True)
+
+    def _current_forecast(self, candidate: CandidatePath, maximize_metric: bool) -> CandidatePath:
+        """An old expected gain is relative to the incumbent at estimation time."""
+        node = self.graph.nodes.get(candidate.variant_id, {})
+        if "estimate_reference_metric" not in node:
+            return candidate  # Legacy callers without forecast provenance.
+        metrics = [float(data["metric"]) for _, data in self.graph.nodes(data=True)
+                   if data.get("node_type") == "outcome" and data.get("metric") is not None
+                   and data.get("status") != "failed"
+                   and (not candidate.evaluation_context
+                        or data.get("evaluation_context") == candidate.evaluation_context)]
+        reference = node["estimate_reference_metric"]
+        # No measured starting metric means the initial forecast cannot be
+        # interpreted as an incremental gain over a later measured incumbent.
+        if reference is None:
+            gain = 0.0
+        elif not metrics:
+            return candidate
+        else:
+            best = max(metrics) if maximize_metric else min(metrics)
+            improvement = (best - float(reference)) * (1 if maximize_metric else -1)
+            gain = max(0.0, candidate.expected_gain - max(0.0, improvement))
+        return candidate.model_copy(update={"expected_gain": gain})
+
+    def record_resource_cost(self, variant_id: str, seconds: float) -> None:
+        """Keep full experimental resource cost separate from program runtime."""
+        if variant_id in self.graph and self.graph.nodes[variant_id].get('node_type') == 'outcome':
+            self.graph.nodes[variant_id]['resource_seconds'] = max(0.0, float(seconds))
+            self.graph.nodes[variant_id]['resource_cost_basis'] = 'local_plus_token_equivalent'
+            self._save()
 
     def selection_signal(
         self,
@@ -977,6 +1053,15 @@ class ExperimentPathGraph:
         )
         return {
             "feasible": feasible,
+            "gain_estimate_basis": (
+                "unknown_without_measured_reference"
+                if "estimate_reference_metric" in self.graph.nodes.get(candidate.variant_id, {})
+                and self.graph.nodes[candidate.variant_id]["estimate_reference_metric"] is None
+                else "incremental_forecast"
+            ),
+            "estimate_reference_metric": self.graph.nodes.get(candidate.variant_id, {}).get("estimate_reference_metric"),
+            "estimate_iteration": self.graph.nodes.get(candidate.variant_id, {}).get("estimate_iteration"),
+            "metric_gain_scale": self.ranking_gain_scale,
             "required_seconds": candidate.estimated_seconds + max(0, reserve_seconds),
             "remaining_seconds": remaining_seconds,
             "reserve_seconds": reserve_seconds,
@@ -1006,26 +1091,6 @@ class ExperimentPathGraph:
                 if semantic_saturated
                 else "active"
             ),
-            "gain_multiplier": (
-                0.70
-                if factor_stuck and not is_composition
-                else 0.75
-                if semantic_saturated
-                else 1.0
-            ),
-            "information_multiplier": (
-                1.45
-                if initial_phase and not semantic_outcomes
-                else 1.25
-                if not semantic_outcomes
-                else 1.35
-                if is_composition and composition_gap
-                else 1.10
-                if factor_stuck
-                else 0.75
-                if semantic_saturated
-                else 1.0
-            ),
         }
 
     def calibrate(
@@ -1039,8 +1104,17 @@ class ExperimentPathGraph:
         """
 
         samples: list[dict[str, Any]] = []
+        compatible_metrics = [float(data["metric"]) for _, data in self.graph.nodes(data=True)
+                              if data.get("node_type") == "outcome" and data.get("metric") is not None
+                              and data.get("status") != "failed"
+                              and (not candidate.evaluation_context
+                                   or data.get("evaluation_context") == candidate.evaluation_context)]
+        best_metric = ((max if maximize_metric else min)(compatible_metrics) if compatible_metrics else None)
+        candidate_parent = self.graph.nodes.get(candidate.parent_variant_id, {}).get("metric")
         for node_id, data in self.graph.nodes(data=True):
             if data.get("node_type") != "outcome" or data.get("metric") is None:
+                continue
+            if candidate.evaluation_context and data.get('evaluation_context') != candidate.evaluation_context:
                 continue
             similarity = _method_similarity(candidate, data)
             if similarity <= 0.0:
@@ -1056,11 +1130,33 @@ class ExperimentPathGraph:
                 gain = float(data["metric"]) - float(parent_metric)
                 if not maximize_metric:
                     gain = -gain
+            if candidate.evaluation_context:
+                comparison = data.get('comparison') or {}
+                # Similarity is a retrieval/cost signal, not credit for a different
+                # intervention. Compare the whole declared change from the same
+                # starting version; partial factor overlap cannot split its credit.
+                factors = {str(x).strip().casefold() for x in candidate.method.changed_factors if str(x).strip()}
+                historical_method = MethodDescriptor.model_validate(data.get('method') or {})
+                historical_factors = {str(x).strip().casefold() for x in historical_method.changed_factors
+                                      if str(x).strip()}
+                comparable_change = (bool(factors) and factors == historical_factors
+                                     and bool(candidate.parent_variant_id)
+                                     and candidate.parent_variant_id == parent_id
+                                     and candidate.method.target_scope == historical_method.target_scope)
+                gain = comparison.get('gain') if comparison.get('status') == 'paired' and comparable_change else None
+            if gain is not None and best_metric is not None:
+                if candidate_parent is not None:
+                    # A transferable intervention gain applies to this code base,
+                    # then must beat the project best, not merely its weaker parent.
+                    gap = (float(best_metric) - float(candidate_parent)) * (1 if maximize_metric else -1)
+                    gain = float(gain) - max(0.0, gap)
+                elif candidate.evaluation_context:
+                    gain = None  # Cannot place a measured delta on an unknown base.
             samples.append(
                 {
                     "gain": gain,
                     "failed": data.get("status") == "failed",
-                    "seconds": data.get("wall_seconds"),
+                    "seconds": data.get("resource_seconds") if data.get("resource_seconds") is not None else data.get("wall_seconds"),
                     "weight": similarity,
                 }
             )
@@ -1070,6 +1166,8 @@ class ExperimentPathGraph:
         total_weight = sum(float(item["weight"]) for item in samples)
         usable_gains = [item for item in samples if item["gain"] is not None]
         confidence = min(0.75, total_weight / 4.0)
+        gain_confidence = (min(0.75, sum(float(item['weight']) for item in usable_gains) / 4.0)
+                           if candidate.evaluation_context else confidence)
         expected_gain = (
             sum(float(item["gain"]) * float(item["weight"]) for item in usable_gains)
             / sum(float(item["weight"]) for item in usable_gains)
@@ -1091,7 +1189,7 @@ class ExperimentPathGraph:
         )
         return candidate.model_copy(
             update={
-                "expected_gain": max(0.0, (1.0 - confidence) * candidate.expected_gain + confidence * max(0.0, expected_gain)),
+                "expected_gain": max(0.0, (1.0 - gain_confidence) * candidate.expected_gain + gain_confidence * max(0.0, expected_gain)),
                 "failure_risk": min(1.0, (1.0 - confidence) * candidate.failure_risk + confidence * failure_rate),
                 "estimated_seconds": max(1, round((1.0 - confidence) * candidate.estimated_seconds + confidence * measured_seconds)),
             }
@@ -1150,7 +1248,8 @@ class ExperimentPathGraph:
     def _relevance(self, node_id: str, query: str, distance: int) -> float:
         data = self.graph.nodes[node_id]
         haystack = json.dumps(data, ensure_ascii=False).lower()
-        overlap = sum(token in haystack for token in _tokens(query))
+        tokens = set(_tokens(query))
+        overlap = sum(token in haystack for token in tokens) / max(1, len(tokens))
         status_bonus = 0.5 if data.get("status") in {"adopted", "adopted_outcome", "promising_outcome", "deferred_outcome"} else 0.0
         return float(overlap) + status_bonus - 0.25 * distance
 
@@ -1174,6 +1273,7 @@ class ExperimentPathGraph:
                     "target": target,
                     "relation": edge.get("relation"),
                     "edge_type": edge.get("edge_type"),
+                    "cited_as_evidence": edge.get("cited_as_evidence", False),
                     "label": edge.get("label"),
                     "reason": edge.get("reason", ""),
                     "target_change": edge.get("target_change"),
@@ -1222,6 +1322,24 @@ class ExperimentPathGraph:
         """Upgrade old graph records with explicit direction semantics."""
 
         changed = False
+        # Older files may have lost edge roles when a parent was also cited.
+        # Immutable node provenance recovers that role without inventing a path.
+        for target, node in list(self.graph.nodes(data=True)):
+            parent = node.get("parent_variant_id")
+            if node.get("node_type") != "outcome" or parent not in self.graph:
+                continue
+            edge = self.graph.get_edge_data(parent, target)
+            if edge is None or edge.get("edge_type") != "lineage":
+                was_evidence = bool(edge and edge.get('edge_type') == 'evidence')
+                previous_relation = edge.get('relation') if edge and edge.get('edge_type') == 'related' else None
+                self.graph.add_edge(parent, target, edge_type="lineage", relation=node.get("relation", "deepen"),
+                    label=node.get("relation", "deepen"), status=node.get('status'),
+                    cited_as_evidence=was_evidence or parent in node.get('evidence_parent_ids', []),
+                    reason="Code parent recovered from the recorded parent_variant_id.",
+                    target_change=self._change_payload(target))
+                if previous_relation:
+                    self.graph.edges[parent,target]['also_related_as']=previous_relation
+                changed = True
         for source, target, edge in self.graph.edges(data=True):
             relation = str(edge.get("relation", edge.get("label", "related")))
             if "edge_type" not in edge:

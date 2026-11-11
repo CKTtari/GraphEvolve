@@ -43,6 +43,10 @@ class MemoryCard(BaseModel):
     mutation_class: str = ""
     change_logic: str = ""
     method_components: dict[str, Any] = Field(default_factory=dict)
+    implementation_summary: str = ""
+    evaluation_context: dict[str, str] = Field(default_factory=dict)
+    comparison: dict[str, Any] = Field(default_factory=dict)
+    run_artifact_id: str | None = None
 
 
 class MemoryGraph:
@@ -87,6 +91,10 @@ class MemoryGraph:
             "mutation_class": card.mutation_class,
             "change_logic": card.change_logic,
             "method_components": card.method_components,
+            "implementation_summary": card.implementation_summary,
+            "evaluation_context": card.evaluation_context,
+            "comparison": card.comparison,
+            "run_artifact_id": card.run_artifact_id,
         }
         self.nodes[card.card_id] = node
         existing = [
@@ -105,6 +113,11 @@ class MemoryGraph:
                     weight=1.0,
                     reason="当前实验从父版本继续，并执行本轮记录的修改。",
                 )
+                # A measured comparison is distinct from similarity or citation.
+                if card.comparison.get('status') == 'paired':
+                    edge = self.edges[-1]
+                    edge['comparison'] = card.comparison
+                    edge['evidence_kind'] = 'paired_measurement'
                 parent_linked = True
                 break
 
@@ -156,7 +169,7 @@ class MemoryGraph:
                 other,
                 node,
                 relation=relation,
-                edge_type="evidence",
+                edge_type="similarity",
                 weight=min(1.0, weight),
                 reason=(
                     "同一方法族的前序证据。"
@@ -257,6 +270,8 @@ class MemoryGraph:
                         "edge_type": edge.get("edge_type"),
                         "reason": edge.get("reason", ""),
                         "target_change": edge.get("target_change", {}),
+                        "comparison": edge.get("comparison", {}),
+                        "evidence_kind": edge.get("evidence_kind"),
                         "direction": direction,
                     }
                 ]
@@ -307,6 +322,8 @@ class MemoryGraph:
                     "edge_type": edge.get("edge_type"),
                     "reason": edge.get("reason", ""),
                     "target_change": edge.get("target_change", {}),
+                    "comparison": edge.get("comparison", {}),
+                    "evidence_kind": edge.get("evidence_kind"),
                     "direction": "ancestor" if target == card_id else "descendant",
                 }
             )
@@ -391,6 +408,7 @@ class ExperimentMemory:
         query: str,
         limit: int = 6,
         seed_variant_ids: list[str] | None = None,
+        evaluation_context: dict[str, str] | None = None,
     ) -> list[dict[str, Any]]:
         """Retrieve directed history anchored at active variants.
 
@@ -403,6 +421,7 @@ class ExperimentMemory:
         tokens = set(_tokens(query))
         cards = [card for card in self._read() if card.task_id == task_id]
         scored: list[tuple[float, int, MemoryCard, str]] = []
+        lexical_seeds: list[tuple[float, int, MemoryCard]] = []
         by_id = {card.card_id: card for card in cards}
         seed_ids: list[str] = []
         requested_variants = {str(value) for value in (seed_variant_ids or []) if value}
@@ -423,11 +442,13 @@ class ExperimentMemory:
             ).lower()
             overlap = sum(token in searchable for token in tokens)
             if overlap:
-                if card.card_id not in seed_ids:
-                    seed_ids.append(card.card_id)
+                lexical_seeds.append((float(overlap), -position, card))
                 # Earlier tuple component is relevance; the second keeps newer
                 # equally relevant cards ahead without hiding the score.
                 scored.append((float(overlap), -position, card, "lexical"))
+        if not seed_ids and lexical_seeds:
+            seed_ids = [card.card_id for _, _, card in sorted(lexical_seeds, key=lambda x: (x[0], x[1]),
+                                                               reverse=True)[:2]]
         if not seed_ids and cards:
             # A graph should still provide a starting point when the current
             # question uses vocabulary that does not occur in old cards.
@@ -441,7 +462,12 @@ class ExperimentMemory:
             card = by_id.get(card_id)
             if card is not None and card.card_id not in seed_ids:
                 scored.append((0.35 * float(item["score"]), 0, card, "memory_graph"))
-        ranked = sorted(scored, key=lambda item: (item[0], item[1]), reverse=True)
+        source_priority = {"graph_anchor": 3, "memory_graph": 2, "memory_graph_seed": 2,
+                           "lexical": 1 if requested_variants else 3}
+        ranked = sorted(scored, key=lambda item: (source_priority.get(item[3], 0),
+                        bool(evaluation_context and item[2].evaluation_context == evaluation_context),
+                        item[0], item[1]),
+                        reverse=True)
         chosen: list[dict[str, Any]] = []
         seen: set[str] = set()
         for score, _, card, source in ranked:
@@ -449,6 +475,10 @@ class ExperimentMemory:
                 continue
             seen.add(card.card_id)
             row = {"relevance": score, "retrieval_source": source, **card.model_dump(mode="json")}
+            if evaluation_context:
+                row['condition_match'] = card.evaluation_context == evaluation_context
+                if not row['condition_match']:
+                    row['evidence_use'] = 'hypothesis_only_until_revalidated'
             row["memory_graph_trace"] = related_meta.get(
                 card.card_id,
                 self.graph.local_trace(card.card_id, task_id),
@@ -457,6 +487,9 @@ class ExperimentMemory:
             if len(chosen) >= limit:
                 break
         return chosen
+
+    def for_variant(self, variant_id: str) -> MemoryCard | None:
+        return next((card for card in reversed(self._read()) if card.variant_id == variant_id), None)
 
     def graph_profile(self, task_id: str) -> dict[str, Any]:
         return self.graph.profile(task_id)

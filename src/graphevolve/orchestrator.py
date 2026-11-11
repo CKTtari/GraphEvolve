@@ -25,11 +25,13 @@ from .artifacts import ArtifactStore
 from .clock import active_monotonic
 from .coding_tools import CodingNeedsReplan, build_plan_with_tools
 from .dashboard import write_dashboard
+from .evidence import compare_runs
 from .execution import Executor, Verifier
 from .llm import (
     LLMDeadlineExceeded,
     LLMOutputValidationError,
     LLMRequestTimeout,
+    LLMTransientError,
     StructuredLLM,
 )
 from .memory import BugMemory, BugRecord, ExperimentMemory, MemoryCard
@@ -61,7 +63,7 @@ from .workspace import WorkspaceManager
 
 logger = logging.getLogger(__name__)
 MIN_COMPARISON_CANDIDATES = 4
-MAX_AGENT_CANDIDATES = 18
+MAX_AGENT_CANDIDATES = 6
 
 
 def _selection_view(
@@ -83,10 +85,10 @@ def _selection_view(
 
     def add(row: dict[str, Any]) -> None:
         index = row.get("index")
-        if isinstance(index, int):
+        if isinstance(index, int) and len(selected) < limit:
             selected.setdefault(index, row)
 
-    for row in ranked_candidates[: max(8, limit // 2)]:
+    for row in ranked_candidates[: max(1, limit // 2)]:
         add(row)
     perspectives = [
         lambda row: float(row.get("graph_signal", {}).get("semantic_novelty", 0.0)),
@@ -101,7 +103,7 @@ def _selection_view(
     ]
     for score in perspectives:
         for row in sorted(ranked_candidates, key=score, reverse=True):
-            if row.get("graph_signal", {}).get("feasible"):
+            if row.get("graph_signal", {}).get("feasible") and row.get("index") not in selected:
                 add(row)
                 break
     for row in ranked_candidates:
@@ -219,7 +221,9 @@ class GraphEvolve:
     def _budget_now(self) -> float:
         """Monotonic research clock, excluding provider request and retry waits."""
         llm = self.question_agent.llm
-        return active_monotonic() - float(getattr(llm, "api_wait_seconds", 0.0))
+        token_budget = getattr(llm, "token_budget", None)
+        return (active_monotonic() - float(getattr(llm, "api_wait_seconds", 0.0))
+                + (token_budget.seconds if token_budget else 0))
 
     def __init__(
         self,
@@ -364,9 +368,16 @@ class GraphEvolve:
         # A technical repair resumes the exact same research question.  The
         # question agent is called only for a genuinely new research round or
         # after valid evidence changes the question.
-        hypothesis = hypothesis_override or self.reflection.refine(contract, state, trigger)
+        joint_plan = None
+        if (hypothesis_override is None and not constraint_feedback
+                and getattr(self.choose.llm, 'supports_joint_research_planning', False)):
+            joint_plan = self.choose.plan(contract, state, trigger)
+        hypothesis = (joint_plan.hypothesis if joint_plan else
+                      hypothesis_override or self.reflection.refine(contract, state, trigger))
         hypothesis_id = self.store.put("hypothesis", hypothesis, [state_id])
-        proposals = self.choose.propose(
+        if joint_plan:
+            self.store.put('research_plan', joint_plan, [state_id, hypothesis_id])
+        proposals = joint_plan.proposals if joint_plan else self.choose.propose(
             contract,
             state,
             hypothesis,
@@ -376,23 +387,11 @@ class GraphEvolve:
             proposals.candidates,
             initial=state.iteration <= 1 and state.incumbent_metric is None,
         )
-        # Only a genuinely narrow initial batch gets one revision. Once a
-        # measured frontier exists, the LLM decides whether to extend,
-        # revisit, or replace the current line; automatically generating a
-        # second batch is expensive and over-specifies exploration.
-        if coverage_gap and state.iteration <= 1:
-            # One bounded revision pass prevents a narrow initial proposal set
-            # from becoming the entire search space.  It keeps the same
-            # hypothesis and does not invent a task-specific predictor.
-            proposals = self.choose.propose(
-                contract,
-                state,
-                hypothesis,
-                coverage_feedback=coverage_gap,
-                constraint_feedback=constraint_feedback,
-            )
+        # Coverage is advisory. Schema recovery fixes missing method metadata;
+        # it must not force a new research batch or different method family.
         attached = self.graph.attach_proposals(
-            graph_parent_variant_id, proposals.candidates, state.iteration
+            graph_parent_variant_id, proposals.candidates, state.iteration,
+            incumbent_metric=state.best_metric,
         )
         # Existing unexecuted nodes remain in the same comparison set as new
         # proposals.  This is the project method pool: the LLM can revisit an
@@ -413,6 +412,7 @@ class GraphEvolve:
         candidates = [
             CandidatePath(
                 variant_id=proposal_node_ids[index],
+                parent_variant_id=change.parent_variant_id or code_parent_variant_id,
                 title=change.title,
                 relation=change.relation,
                 expected_gain=change.expected_gain,
@@ -421,6 +421,7 @@ class GraphEvolve:
                 failure_risk=change.failure_risk,
                 evidence=[hypothesis.observation, hypothesis.hypothesis],
                 method=change.method,
+                evaluation_context=contract.evaluation_context,
             )
             for index, change in enumerate(proposals.candidates)
         ]
@@ -462,7 +463,10 @@ class GraphEvolve:
                     maximize_metric=contract.maximize_metric,
                     plateau_rounds=state.plateau_rounds,
                 ),
-                "candidate": candidate.model_dump(mode="json"),
+                "candidate": {
+                    **proposals.candidates[candidate_indices[candidate.variant_id]].model_dump(mode='json'),
+                    **candidate.model_dump(mode="json"),
+                },
             }
             for candidate, priority in ranked
         ]
@@ -472,12 +476,25 @@ class GraphEvolve:
                 "no candidate fits the remaining time after the finalization reserve"
             )
         selection_view = _selection_view(feasible_ranked)
+        # Retrieve evidence for the actual shortlist, not the first proposals
+        # before ranking. Backtracking alternatives otherwise lost their cards.
+        anchors = list(dict.fromkeys([ref for ref in [graph_parent_variant_id, *[
+            ref for row in selection_view for ref in [row['candidate'].get('parent_variant_id'),
+                *row['candidate'].get('evidence_parent_ids', [])]]] if ref]))
+        state.memory_context = self.experiment_memory.search(
+            contract.task_id, ' '.join([hypothesis.hypothesis, hypothesis.comparison_plan,
+                *[row['candidate']['research_question'] for row in selection_view]]),
+            seed_variant_ids=anchors[:8], evaluation_context=contract.evaluation_context)
+        self.store.put('decision_evidence', {'iteration': state.iteration,
+            'anchors': anchors[:8], 'candidate_indices': [r['index'] for r in selection_view],
+            'cards': state.memory_context}, [hypothesis_id])
         priority_id = self.store.put(
             "candidate_priorities",
             {
                 "iteration": state.iteration,
                 "parent_variant_id": graph_parent_variant_id,
                 "comparison_floor": MIN_COMPARISON_CANDIDATES,
+                "coverage_note": coverage_gap,
                 "comparison_count": len(ranked_payload),
                 "comparison_floor_met": len(ranked_payload) >= MIN_COMPARISON_CANDIDATES,
                 "agent_selection_count": len(selection_view),
@@ -680,9 +697,13 @@ class GraphEvolve:
             return result
         if run.return_code != 0 or run.timed_out or run.metric is None:
             self.projects.record_candidate(
-                self.project, candidate, status="failed", metric=run.metric
+                self.project, candidate, status="deferred" if run.budget_exhausted else "failed", metric=run.metric
             )
-            recovery = last_recovery or self.recovery.diagnose(contract, state, run)
+            recovery = (RecoveryArtifact(
+                failure_class='resource_budget', diagnosis='Research budget exhausted before measurement completed.',
+                repair_directions=[], preserve_question=True,
+                return_to_reflection_reason='Preserve the implementation and hypothesis; resume only with a new budget. No code defect was established.')
+                if run.budget_exhausted else last_recovery or self.recovery.diagnose(contract, state, run))
             recovery_id = self.store.put("recovery", recovery, [run_id])
             self._record_failed_outcome(
                 contract, change, candidate, run, proposal_node_id
@@ -707,7 +728,7 @@ class GraphEvolve:
                     "variant": candidate.variant_id,
                 },
                 hypothesis=hypothesis,
-                resume_mode="technical",
+                resume_mode="budget" if run.budget_exhausted else "technical",
                 completed_research=False,
             )
             self._write_handoff(result)
@@ -853,6 +874,7 @@ class GraphEvolve:
         error: Exception,
     ) -> None:
         assert self.project is not None and self.session is not None
+        artifact_ids = {**artifact_ids, 'run': run_id}
         if run.return_code != 0 or run.timed_out or run.metric is None:
             return
         already_adopted = self.project.incumbent_variant_id == candidate.variant_id
@@ -897,6 +919,9 @@ class GraphEvolve:
                     failure_risk=change.failure_risk,
                     status="adopted" if adopted else "deferred",
                     method=change.method,
+                    evaluation_context=contract.evaluation_context,
+                    comparison=run.comparison,
+                    implementation_summary=run.implementation_summary,
                 )
             )
         # A later assessment or memory call may fail after the outcome node
@@ -937,6 +962,10 @@ class GraphEvolve:
                     mutation_class=change.mutation_class.value,
                     change_logic=change.rationale,
                     method_components=change.method.components,
+                    evaluation_context=contract.evaluation_context,
+                    comparison=run.comparison,
+                    implementation_summary=run.implementation_summary,
+                    run_artifact_id=artifact_ids.get('run'),
                 )
             )
             artifact_ids["memory"] = self.store.put("memory_fallback", card, [fallback_id])
@@ -1054,13 +1083,12 @@ class GraphEvolve:
                     wall_seconds=self._budget_now() - started,
                     stdout="",
                     stderr="technical repair budget exhausted before a model run",
+                    budget_exhausted=True,
                 )
                 run_id = self.store.put("run", run, [current_plan_id])
-                self._record_bug(
-                    contract, current_change, candidate, run, "budget", repair_step
-                )
                 return run, run_id, repair_ids, last_recovery
 
+            repair_parent_sources = self.workspaces.source_snapshot(workspace, contract) if last_review else None
             try:
                 diff = self.workspaces.apply_plan(
                     workspace, current_plan, contract, current_change
@@ -1140,6 +1168,11 @@ class GraphEvolve:
                             known_failures=self.bug_memory.guidance(contract.task_id, limit=12),
                             initial_candidate=candidate.parent_variant_id is None,
                             parent_context=parent_context,
+                            previous_review=last_review,
+                            repair_diff=diff if repair_step else None,
+                            repair_parent_context=([{'path': path, 'content': content}
+                                                    for path, content in repair_parent_sources.items()]
+                                                   if repair_parent_sources is not None else None),
                         )
                 review_id = self.store.put(
                     "implementation_review" if repair_step == 0 else "repair_implementation_review",
@@ -1215,12 +1248,30 @@ class GraphEvolve:
                             deadline_monotonic=active_monotonic() + max(1, remaining_seconds - (self._budget_now() - started)),
                             progress_callback=monitor,
                         )
+                        # Feed the existing coding report back into research.
+                        # The proposal describes intent; the checked code may
+                        # include legitimate details decided during execution.
+                        run.implementation_summary = "Coding report (not metric evidence):\n" + plan.summary[:2500]
+                        if current_plan_id != plan_id:
+                            run.implementation_summary += "\nLatest technical repair:\n" + current_plan.summary[:700]
+                        if (run.return_code == 0 and run.evaluation_evidence is not None
+                                and current_change.parent_variant_id):
+                            parent_card = self.experiment_memory.for_variant(current_change.parent_variant_id)
+                            parent_artifact = (self.store.get(parent_card.run_artifact_id)
+                                               if parent_card and parent_card.run_artifact_id else None)
+                            if parent_artifact:
+                                run.comparison = compare_runs(
+                                    RunArtifact.model_validate(parent_artifact['payload']), run,
+                                    parent_variant_id=current_change.parent_variant_id,
+                                    parent_run_id=parent_card.run_artifact_id,
+                                    maximize=contract.maximize_metric)
                         run_id = self.store.put(
                             "run" if repair_step == 0 else "repair_run",
                             run,
                             [verify_id],
                         )
                         if run.return_code == 0 and not run.timed_out and run.metric is not None:
+                            self.projects.checkpoint_candidate(self.project, candidate, contract)
                             if repair_step:
                                 self._record_bug(
                                     contract,
@@ -1231,6 +1282,8 @@ class GraphEvolve:
                                     repair_step,
                                     resolved=True,
                                 )
+                            return run, run_id, repair_ids, last_recovery
+                        if run.budget_exhausted:
                             return run, run_id, repair_ids, last_recovery
                         self._record_bug(
                             contract, current_change, candidate, run, "execution", repair_step
@@ -1309,6 +1362,7 @@ class GraphEvolve:
                         repair_plan = build_plan_with_tools(
                             self.question_agent.llm, workspace, contract, repair_change,
                             check_repair_budget, known_failures=known_failures,
+                            parent_sources=parent_sources,
                             repair_feedback={"run": repair_input.model_dump(mode="json"),
                                              "recovery": recovery.model_dump(mode="json"),
                                              "review": last_review.model_dump(mode="json") if last_review else None},
@@ -1481,7 +1535,7 @@ class GraphEvolve:
                         },
                     )
                 break
-            except LLMRequestTimeout as exc:
+            except (LLMRequestTimeout, LLMOutputValidationError, LLMTransientError) as exc:
                 elapsed = max(1, int(self._budget_now() - iteration_started))
                 remaining_seconds = max(0, remaining_seconds - elapsed)
                 consecutive_llm_timeouts += 1
@@ -1496,6 +1550,7 @@ class GraphEvolve:
                             "remaining_seconds": remaining_seconds,
                             "consecutive_timeouts": consecutive_llm_timeouts,
                             "reason": str(exc),
+                            "error_type": type(exc).__name__,
                         },
                     )
                 # A provider stall must not consume a research round or trap
@@ -1512,7 +1567,7 @@ class GraphEvolve:
                             self.session.session_id,
                             "research_stop",
                             {
-                                "reason": "repeated LLM request timeouts",
+                                "reason": "repeated provider timeouts, transport or structured-output failures",
                                 "completed_rounds": completed_rounds,
                             },
                         )
@@ -1564,6 +1619,8 @@ class GraphEvolve:
             # Local planning, editing and execution count; provider waits do not.
             elapsed = max(1, int(self._budget_now() - iteration_started))
             remaining_seconds -= elapsed
+            variant_id = result.artifact_ids.get('variant', result.workspace.name)
+            self.graph.record_resource_cost(variant_id, self._budget_now() - iteration_started)
             if self.project is not None and self.session is not None:
                 self.projects.append_event(
                     self.project, self.session.session_id, "research_attempt_timing",
@@ -1574,6 +1631,11 @@ class GraphEvolve:
                      "execution_seconds": result.run.wall_seconds if result.run else None,
                      "remaining_seconds": max(0, remaining_seconds)},
                 )
+            if result.resume_mode == 'budget':
+                self.projects.append_event(self.project, self.session.session_id, 'budget_stop',
+                    {'remaining_seconds': max(0, remaining_seconds),
+                     'reason': 'research budget interrupted measurement; no repair requested'})
+                break
             if result.resume_mode == "replan":
                 consecutive_replans += 1
                 if consecutive_replans >= contract.max_replan_steps:
@@ -1746,6 +1808,7 @@ class GraphEvolve:
         proposal_node_id: str,
         artifact_ids: dict[str, str],
     ) -> IterationResult:
+        artifact_ids = {**artifact_ids, 'variant': candidate.variant_id}
         if assessment.decision == "evidence":
             memory = self._assessment_memory(contract, change, run, assessment)
             memory.decision = assessment.decision
@@ -1772,6 +1835,9 @@ class GraphEvolve:
                     failure_risk=change.failure_risk,
                     status="needs_evidence",
                     method=change.method,
+                    evaluation_context=contract.evaluation_context,
+                    comparison=run.comparison,
+                    implementation_summary=run.implementation_summary,
                 )
             )
             self.graph.record_outcome(proposal_node_id, variant_id, "needs_evidence")
@@ -1803,6 +1869,10 @@ class GraphEvolve:
                     mutation_class=change.mutation_class.value,
                     change_logic=change.rationale,
                     method_components=change.method.components,
+                    evaluation_context=contract.evaluation_context,
+                    comparison=run.comparison,
+                    implementation_summary=run.implementation_summary,
+                    run_artifact_id=artifact_ids.get('run'),
                     tags=[change.title, change.mutation_class.value, change.relation, *memory.applicable_conditions],
                 )
             )
@@ -1873,6 +1943,9 @@ class GraphEvolve:
                     failure_risk=change.failure_risk,
                     status="adopted" if assessment.decision == "adopt" else node_status,
                     method=change.method,
+                    evaluation_context=contract.evaluation_context,
+                    comparison=run.comparison,
+                    implementation_summary=run.implementation_summary,
                 )
             )
             self.graph.record_outcome(
@@ -1919,6 +1992,10 @@ class GraphEvolve:
                     mutation_class=change.mutation_class.value,
                     change_logic=change.rationale,
                     method_components=change.method.components,
+                    evaluation_context=contract.evaluation_context,
+                    comparison=run.comparison,
+                    implementation_summary=run.implementation_summary,
+                    run_artifact_id=artifact_ids.get('run'),
                     tags=[
                         change.title,
                         change.mutation_class.value,
@@ -1964,6 +2041,9 @@ class GraphEvolve:
                     failure_risk=change.failure_risk,
                     status="deferred",
                     method=change.method,
+                    evaluation_context=contract.evaluation_context,
+                    comparison=run.comparison,
+                    implementation_summary=run.implementation_summary,
                 )
             )
             self.graph.record_outcome(proposal_node_id, variant_id, "stopped")
@@ -1995,6 +2075,10 @@ class GraphEvolve:
                     mutation_class=change.mutation_class.value,
                     change_logic=change.rationale,
                     method_components=change.method.components,
+                    evaluation_context=contract.evaluation_context,
+                    comparison=run.comparison,
+                    implementation_summary=run.implementation_summary,
+                    run_artifact_id=artifact_ids.get('run'),
                     tags=[change.title, change.mutation_class.value, "stopped"],
                 )
             )
@@ -2034,15 +2118,19 @@ class GraphEvolve:
                 mutation_class=change.mutation_class,
                 question=change.research_question,
                 evidence_summary=summary,
-                applicable_conditions=["technical failure"],
+                applicable_conditions=["budget interruption" if run.budget_exhausted else "technical failure"],
                 metric=run.metric,
                 wall_seconds=run.wall_seconds,
-                failure_risk=1.0,
-                status="failed",
+                failure_risk=change.failure_risk if run.budget_exhausted else 1.0,
+                status="needs_evidence" if run.budget_exhausted else "failed",
                 method=change.method,
+                evaluation_context=contract.evaluation_context,
+                comparison=run.comparison,
+                implementation_summary=run.implementation_summary,
             )
         )
-        self.graph.record_outcome(proposal_node_id, candidate.variant_id, "failed")
+        self.graph.record_outcome(proposal_node_id, candidate.variant_id,
+                                  "needs_evidence" if run.budget_exhausted else "failed")
 
     def _record_bug(
         self,
@@ -2085,6 +2173,7 @@ class GraphEvolve:
         decision = (
             result.assessment.decision
             if result.assessment
+            else "budget_stop" if result.resume_mode == "budget"
             else "replan" if result.resume_mode == "replan" else "recovery"
         )
         metric = result.run.metric if result.run else None
@@ -2213,6 +2302,7 @@ class GraphEvolve:
                 contract.task_id,
                 query,
                 seed_variant_ids=[parent_variant_id] if parent_variant_id else None,
+                evaluation_context=contract.evaluation_context,
             ),
             method_pool=self.graph.method_pool(limit=60),
             memory_graph_context=self.experiment_memory.graph_profile(contract.task_id),
@@ -2252,6 +2342,8 @@ class GraphEvolve:
         payload = {
             "project": asdict(project),
             "session": asdict(session),
+            "budget": (json.loads((project_path / 'budget.json').read_text(encoding='utf-8'))
+                       if (project_path / 'budget.json').is_file() else {}),
             "events": self.projects.events(project, selected_session, limit=100000),
             "method_graph": graph.export_payload(),
             "memory_graph": {

@@ -189,3 +189,7 @@ R&D-Agent 官方源码的量化流程将决策拆为因子和模型两类，并�
 AlphaMemo 接口排障：同一时段用完全相同的模型、消息及 `temperature=0.7, max_tokens=180`，原版 urllib 请求返回 HTTP 502，OpenAI SDK 请求成功；SDK 响应触发 length 截断，原解析器还可能将解释性文本当作公式。新增 `benchmarks/finance_probe/run_alphamemo_strict.py` 作为外置适配入口：沿用官方搜索和提示、改用 SDK、移除固定 180 token 限制，记录调用情况；响应为空、截断、语法错误或重试失败时不使用备用公式。模拟有效输出和空输出检查通过。启动该适配入口进行真实数据实验的命令被自动审批拒绝，尚没有该入口的完整实测结果。
 
 2026-11-06：AlphaMemo 经用户启动严格 SDK 入口完成 2 候选真实数据预检；两个公式均由 deepseek-v4.1-flash 产生，两个可执行、均未满足其收录条件，无备用公式，分别使用 5741 和 4467 tokens。输出 `cache/finance_probe/alphamemo_realdata_strict.json`。该预检是 CSI500 原始下一收盘标签，不是当前 CSI300 开盘标签的同协议成绩。GraphEvolve 成本反馈组第 1 轮 Rank IC 0.067565，墙上时间约 2024 秒，其中 API 等待 1297 秒、本地研究 726 秒，正式执行 75.65 秒；CodingToolTurn 49 次、诊断命令 28 次。已在编码提示中鼓励有目的的小检查，成功后避免无新目的重复完整执行；改变对已运行进程不生效，下一次进程启动后生效。
+
+2026-11-06：按批阅实现可选金融基础组件 `benchmarks/finance_probe/components/finance_components.py`，包括显式 gap 的时间切分、横截面排序、预测格式校验和独立模型构造函数；不自动选择预测器。`prepare_optional_components.py` 将已有任务复制为独立任务，两个 Agent 通过相同合同获得可编辑组件，轻量 Agent 在选择父版本时继承全部可编辑文件。Verifier 允许任务工作区中的本地模块导入，仍拒绝未声明的外部包。三个定向测试和真实小样本切分检查通过。组件版路径为 `cache/finance_probe/alpha158_portfolio_components_v03`，未插入正在运行的旧任务。
+
+本次第 5 轮先后多次审查和修复，核心是对父版本的树模型与时间切分进行一致比较。新增 `read_parent_file`，把审查器已使用的初始父版本源代码快照按需提供给 Coding Agent；当前会话已重启加载改动。2026-11-06 17:40 E 盘因候选输入复制耗尽，进程报错；已把 Qlib 下载包、旧 pip 缓存和 5 个中断后遗留的编码暂存目录移到 `D:\graphevolve-archive\finance-probe`，没有删除实验版本或日志。候选仍复制数据以隔离修改，因此磁盘占用增长问题尚未从架构上消除；恢复后的剩余研究预算已按 API 等待与本地开销区分扣除。

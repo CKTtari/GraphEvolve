@@ -216,6 +216,10 @@ class ProjectManager:
         """Create a candidate branch/worktree and hydrate task data into it."""
 
         parent = self.get_candidate(project, parent_variant_id) if parent_variant_id else None
+        if parent is not None and parent.commit is None:
+            # Old, unadopted outcomes can have source only in their worktree.
+            # Preserve that version rather than silently inheriting the incumbent.
+            self.checkpoint_candidate(project, parent, contract)
         parent_commit = parent.commit if parent and parent.commit else project.incumbent_commit
         variant_id = uuid.uuid4().hex
         branch = f"graphevolve/{session.session_id}/{variant_id[:10]}"
@@ -270,6 +274,24 @@ class ProjectManager:
         self._write_candidate(project, candidate)
         return candidate
 
+    def checkpoint_candidate(
+        self, project: ProjectRecord, candidate: CandidateRecord, contract: TaskContract,
+    ) -> CandidateRecord:
+        """Freeze editable sources without promoting this candidate as incumbent."""
+        workspace = Path(candidate.workspace)
+        paths = sorted({p.relative_to(workspace).as_posix()
+                        for pattern in contract.editable_paths or [contract.solution_entrypoint]
+                        for p in workspace.glob(pattern) if p.is_file()})
+        if paths:
+            self._git(workspace, 'add', '--', *paths)
+        if self._git(workspace, 'diff', '--cached', '--name-only').strip():
+            self._git(workspace, 'commit', '-m', f'graphevolve: checkpoint {candidate.variant_id}')
+        candidate.commit = self._git(workspace, 'rev-parse', 'HEAD').strip()
+        candidate.source_files = sorted(set(candidate.source_files) | set(paths))
+        candidate.updated_at = _now()
+        self._write_candidate(project, candidate)
+        return candidate
+
     def adopt_candidate(
         self,
         project: ProjectRecord,
@@ -283,7 +305,7 @@ class ProjectManager:
             self._git(workspace, "add", "--", *changed_files)
             # A model can occasionally propose a no-op edit. In that case the
             # parent commit remains the candidate revision without a false commit.
-            if self._git(workspace, "status", "--porcelain").strip():
+            if self._git(workspace, "diff", "--cached", "--name-only").strip():
                 self._git(workspace, "commit", "-m", message)
         candidate.commit = self._git(workspace, "rev-parse", "HEAD").strip()
         self.record_candidate(project, candidate, status="adopted", metric=metric)

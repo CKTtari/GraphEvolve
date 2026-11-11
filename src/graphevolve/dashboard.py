@@ -22,10 +22,15 @@ def write_dashboard(target: str | Path, payload: dict[str, Any]) -> Path:
     release = __version__
     brand = escape(f"GraphEvolve v{release}")
     document_title = escape(f"GraphEvolve v{release} · {project_id}")
+    session_status = str(payload.get('session', {}).get('status', 'unknown'))
+    status_label = {'completed': '已结束', 'interrupted': '已中断', 'active': '运行中',
+                    'paused': '已暂停'}.get(session_status, '状态未知')
     target_path.write_text(
         _HTML_TEMPLATE.replace("__BRAND__", brand)
         .replace("__PROJECT__", project_id)
         .replace("__DOCUMENT_TITLE__", document_title)
+        .replace("__RUN_LABEL__", escape(status_label))
+        .replace("__RUN_STATE__", escape(session_status, quote=True))
         .replace("__DATA__", data),
         encoding="utf-8",
     )
@@ -51,6 +56,11 @@ button { cursor:pointer; }
 .toolbar { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:8px; }
 .toolbar span { color:var(--muted); }
 .project-name { color:var(--muted); font-size:12px; max-width:420px; overflow-wrap:anywhere; }
+.run-state { padding:5px 12px; border:1px solid var(--line); border-radius:5px; font-weight:700; }
+.run-state[data-state="completed"] { color:var(--good); background:#edf7f1; }
+.run-state[data-state="interrupted"] { color:var(--bad); background:#fff0f2; }
+.run-state[data-state="active"] { color:var(--accent); background:#eef3ff; }
+#runDetail { color:var(--muted); padding:0 24px 10px; }
 #canvas { width:100%; height:min(76vh,820px); min-height:650px; background:#fff; border-radius:6px; border:1px solid #d9dee7; touch-action:none; cursor:grab; }
 #canvas:active { cursor:grabbing; }
 .zoom-controls { display:inline-flex; gap:4px; margin-left:auto; }
@@ -122,11 +132,53 @@ svg text { font-family:inherit; }
 </style>
 </head>
 <body>
-<header><h1>__BRAND__</h1><span class="project-name">__PROJECT__</span><label>轮次 <select id="iteration"></select></label><button id="methodBtn">方法图</button><button id="memoryBtn">经验图</button><button id="allBtn">全部</button><span id="status"></span></header>
+<header><h1>__BRAND__</h1><span class="project-name">__PROJECT__</span><strong id="runState" class="run-state" data-state="__RUN_STATE__" role="status">__RUN_LABEL__</strong><label>轮次 <select id="iteration"></select></label><button id="methodBtn">方法图</button><button id="memoryBtn">经验图</button><button id="allBtn">全部</button><span id="status"></span></header>
+<div id="runDetail"></div>
 <div class="layout"><main class="panel"><div class="toolbar"><span id="viewName">方法图</span><span>左键点击选择；按住左键拖动节点；空白处拖动画布；滚轮缩放。</span><span id="relationHint"></span><span class="zoom-controls"><button id="zoomOut" title="缩小">−</button><button id="zoomIn" title="放大">＋</button><button id="resetView">重置视图</button></span></div><svg id="canvas" viewBox="0 0 1200 700" preserveAspectRatio="xMidYMid meet"></svg><section id="scoreChart" class="chart-panel"></section><section id="candidatePanel" class="chart-panel"></section><div id="summary" class="cards"></div></main><aside class="panel"><h2>节点或边详情</h2><div id="details">选择一个节点或有向边</div></aside></div>
 <script>
 const DATA = __DATA__;
 const $ = id => document.getElementById(id);
+let latestSession = DATA.session || {};
+let latestBudget = DATA.budget || {};
+function renderRunStatus(apiState=null, live=false){
+  const s=latestSession, state=s.status || 'unknown';
+  const labels={completed:'已结束',interrupted:'已中断',active:'运行中',paused:'已暂停'};
+  let title=labels[state] || '状态未知';
+  if(state==='active' && apiState?.state==='waiting_for_service')title='等待 API 恢复';
+  if(state==='active' && apiState?.state==='waiting_for_balance')title='等待 API 余额恢复';
+  $('runState').textContent=title; $('runState').dataset.state=state;
+  const events=DATA.events || [];
+  const stop=[...events].reverse().find(e=>['budget_stop','research_stop'].includes(e.kind));
+  const budget=latestBudget, tokens=budget.tokens || {};
+  const spent=Number(budget.local_seconds || 0)+Number(tokens.equivalent_seconds || 0);
+  const reasons={budget_exhausted:'研究预算已用完',researcher_stop:'Agent 决定结束',
+    iteration_limit:'达到轮次上限',finalization_reserve:'预算进入收尾阶段',
+    experiment_does_not_fit:'剩余预算不足以执行下一项实验'};
+  let reason=reasons[budget.stop_reason] || budget.stop_reason || '';
+  if(state==='completed' && !reason){
+    if((budget.limit_seconds && spent>=budget.limit_seconds) || stop?.kind==='budget_stop')reason='研究预算已用完';
+    else reason=stop?.payload?.reason || '研究流程已结束';
+  }
+  const stamp=state==='completed' || state==='interrupted' ? '结束记录时间' : '最近记录时间';
+  const when=s.updated_at ? new Date(s.updated_at).toLocaleString() : '未知';
+  $('runDetail').textContent=[reason,`${stamp} ${when}`,live?'已同步会话状态':'页面导出时的状态'].filter(Boolean).join(' · ');
+  $('status').textContent=`当前版本 ${DATA.project?.incumbent_variant_id || 'baseline'}`;
+}
+async function syncRunStatus(){
+  if(!/^https?:$/.test(location.protocol))return;
+  try{
+    const response=await fetch('session.json',{cache:'no-store'});
+    if(!response.ok)return;
+    const session=await response.json();
+    if(session.session_id!==DATA.session?.session_id)return;
+    latestSession=session;
+    const [budget,api]=await Promise.all(['../../budget.json','../../api_status.json'].map(async path=>{
+      try{const r=await fetch(path,{cache:'no-store'});return r.ok?await r.json():null;}catch(_){return null;}
+    }));
+    if(budget)latestBudget=budget;
+    renderRunStatus(api,true);
+  }catch(_){renderRunStatus();$('runDetail').textContent+=' · 状态同步不可用';}
+}
 let view = 'method', round = 'all';
 const positionStore = new Map();
 const transformStore = new Map();
@@ -628,7 +680,7 @@ function init(){
   $('zoomIn').onclick=()=>{const rect=$('canvas').getBoundingClientRect();zoomAt({clientX:rect.left+rect.width/2,clientY:rect.top+rect.height/2},1.25);};
   $('zoomOut').onclick=()=>{const rect=$('canvas').getBoundingClientRect();zoomAt({clientX:rect.left+rect.width/2,clientY:rect.top+rect.height/2},0.8);};
   $('resetView').onclick=resetView;
-  const p=DATA.project||{}; const s=DATA.session||{}; $('status').textContent=`${s.status||''} · 当前版本 ${p.incumbent_variant_id||'baseline'}`; draw();
+  renderRunStatus(); syncRunStatus(); setInterval(syncRunStatus,10000); draw();
 }
 init();
 </script>

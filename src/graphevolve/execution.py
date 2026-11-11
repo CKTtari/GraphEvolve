@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from .clock import active_monotonic
-from .schemas import RunArtifact, TaskContract, VerificationResult
+from .schemas import EvaluationEvidence, RunArtifact, TaskContract, VerificationResult
 
 
 class Verifier:
@@ -105,10 +105,15 @@ class Verifier:
                     imports.add(node.module.split(".")[0])
         except SyntaxError:
             return []
+        local_modules = {
+            name for name in imports
+            if (entrypoint.parent / f"{name}.py").is_file()
+            or (entrypoint.parent / name / "__init__.py").is_file()
+        }
         disallowed = sorted(
             module
             for module in imports
-            if module not in allowed and module != "__future__"
+            if module not in allowed and module not in local_modules and module != "__future__"
         )
         if not disallowed:
             return [
@@ -180,6 +185,7 @@ class Executor:
                     stderr=self._bounded_text(f"smoke command failed: {smoke_stderr}"),
                     smoke_return_code=smoke_return_code,
                     termination_reason=termination_reason,
+                    budget_exhausted=termination_reason == 'research budget deadline reached',
                     execution_checkpoints=all_checkpoints,
                 )
         if contract.test_command:
@@ -206,6 +212,7 @@ class Executor:
                     smoke_return_code=smoke_return_code,
                     test_return_code=test_return_code,
                     termination_reason=termination_reason,
+                    budget_exhausted=termination_reason == 'research budget deadline reached',
                     execution_checkpoints=all_checkpoints,
                 )
         run_result = self._run_monitored_command(
@@ -277,6 +284,26 @@ class Executor:
             metric_path = workspace / contract.metric_file
         metrics = self._read_metrics(metric_path)
         metric = metrics.get(contract.metric_name)
+        evaluation_evidence = None
+        if contract.evaluation_context and contract.private_evaluation_command and evaluation_return_code == 0:
+            try:
+                payload = json.loads(metric_path.read_text(encoding='utf8'))
+                evaluation_evidence = EvaluationEvidence.model_validate(payload.get('_evidence'))
+                if (evaluation_evidence.context != contract.evaluation_context
+                        or evaluation_evidence.metric_name != contract.metric_name):
+                    raise ValueError('independent evidence does not match the task evaluation context')
+            except (OSError, ValueError, TypeError) as exc:
+                return_code = -4
+                stderr += f'\ninvalid independent evaluation evidence: {exc}'
+        budget_exhausted = timed_out and (
+            termination_reason == 'research budget deadline reached'
+            or evaluation_stderr.strip() == 'research budget deadline reached')
+        incomplete_metrics = {}
+        if return_code != 0 or timed_out:
+            # A judge may write an intermediate metric before later stages fail.
+            # Retain it for diagnosis without presenting it as a measured result.
+            incomplete_metrics, metrics, metric = metrics, {}, None
+            evaluation_evidence = None
         metric_constraints_passed = all(
             key in metrics and metrics[key] >= minimum
             for key, minimum in contract.metric_constraints.items()
@@ -301,6 +328,9 @@ class Executor:
             output_files=outputs,
             termination_reason=termination_reason,
             execution_checkpoints=all_checkpoints,
+            evaluation_evidence=evaluation_evidence,
+            budget_exhausted=budget_exhausted,
+            incomplete_metrics=incomplete_metrics,
         )
 
     def _run_private_evaluation(
@@ -347,6 +377,10 @@ class Executor:
         private_root = Path(tempfile.mkdtemp(prefix="graphevolve-private-eval-", dir=workspace.parent))
         try:
             shutil.copytree(private_source, private_root, dirs_exist_ok=True)
+            metric_source = private_root / contract.metric_file
+            # A copied judge fixture is not the result of this invocation.
+            if metric_source.is_file():
+                metric_source.unlink()
             for relative in contract.required_outputs:
                 source = workspace / relative
                 target = private_root / relative
@@ -372,10 +406,15 @@ class Executor:
             )
             # Copy only the metric back. Labels and private evaluator sources never
             # enter the candidate workspace.
-            metric_source = private_root / contract.metric_file
             metric_copy = workspace / ".graphevolve.private.metrics.json"
             if metric_source.exists():
                 shutil.copy2(metric_source, metric_copy)
+            else:
+                # Do not read the previous invocation's copied metric when a
+                # judge exits successfully without producing a new result.
+                return (code if code != 0 else -1, timed_out, stdout,
+                        (stderr + "\nprivate evaluator did not produce a metric file").strip(),
+                        metric_source)
             if termination_reason and not stderr:
                 stderr = termination_reason
             return code, timed_out, stdout, stderr, metric_copy

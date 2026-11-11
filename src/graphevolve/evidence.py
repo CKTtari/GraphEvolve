@@ -1,0 +1,53 @@
+"""Measured, condition-matched comparisons; no model-invented attribution."""
+from __future__ import annotations
+
+import math
+from collections import defaultdict
+from statistics import fmean
+
+from .schemas import RunArtifact
+
+
+def compare_runs(parent: RunArtifact, current: RunArtifact, *, parent_variant_id: str,
+                 parent_run_id: str, maximize: bool) -> dict:
+    """Compare exactly aligned evaluation units, preserving joint-change credit.
+
+    No intersection-only comparison: that could silently select an easier cohort.
+    Summaries are small; full units stay in the immutable run artifacts.
+    """
+    before, after = parent.evaluation_evidence, current.evaluation_evidence
+    reason = None
+    if any(r.return_code or r.timed_out or r.metric is None for r in (parent, current)):
+        reason = 'unsuccessful_or_unmeasured_run'
+    elif before is None or after is None:
+        reason = 'missing_evaluator_units'
+    elif not before.context or before.context != after.context or before.metric_name != after.metric_name:
+        reason = 'evaluation_context_mismatch'
+    else:
+        a = {u.unit_id: u for u in before.units}
+        b = {u.unit_id: u for u in after.units}
+        if len(a) != len(before.units) or len(b) != len(after.units) or a.keys() != b.keys():
+            reason = 'evaluation_units_mismatch'
+        elif any(a[k].block != b[k].block for k in a):
+            reason = 'evaluation_blocks_mismatch'
+        elif not all(math.isclose(fmean(u.value for u in ev.units), run.metric,
+                                  abs_tol=1e-10, rel_tol=1e-8)
+                     for ev, run in ((before, parent), (after, current))):
+            reason = 'unit_mean_does_not_match_primary_metric'
+    base = {'parent_variant_id': parent_variant_id, 'parent_run_id': parent_run_id}
+    if reason:
+        return {**base, 'status': 'unavailable', 'reason': reason}
+    direction = 1 if maximize else -1
+    blocks = defaultdict(list)
+    for key in sorted(a):
+        blocks[a[key].block].append(direction * (b[key].value - a[key].value))
+    block_rows = [{'block': block, 'units': len(values), 'gain': fmean(values)}
+                  for block, values in sorted(blocks.items())]
+    return {**base, 'status': 'paired', 'metric_name': after.metric_name,
+            'context': after.context, 'units': len(a), 'parent_metric': parent.metric,
+            'current_metric': current.metric, 'gain': direction * (current.metric - parent.metric),
+            'blocks': block_rows[:8], 'block_count': len(block_rows),
+            'mixed_block_signs': any(r['gain'] > 0 for r in block_rows)
+                                  and any(r['gain'] < 0 for r in block_rows),
+            'credit_scope': 'whole_declared_change',
+            'interpretation': 'Observed paired difference; not causal attribution to individual factors.'}
