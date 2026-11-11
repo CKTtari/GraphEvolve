@@ -607,3 +607,71 @@ def test_saved_policy_and_unfinished_intent_restore_without_reexecution(tmp_path
     assert (
         llm.contexts == []
     )  # Reading recovery state performs no hidden model/execution call.
+
+
+def test_large_graph_context_preserves_nodes_edges_and_observation_references():
+    from graphevolve.research_actions import _bounded
+
+    edge = {
+        "source": "parent",
+        "target": "child",
+        "edge_type": "lineage",
+        "relation": "deepen",
+        "direction": "ancestor",
+    }
+    graph = {
+        "kind": "methods",
+        "seeds": ["child"],
+        "nodes": [
+            {
+                "node_id": "child",
+                "parent_variant_id": "parent",
+                "metric": 0.04,
+                "edge_trace": [],
+                "question": "test the added features " * 100,
+                "method": {"components": {"a": "feature description " * 300}},
+                "implementation_summary": "implementation detail " * 400,
+            },
+            {
+                "node_id": "parent",
+                "metric": 0.03,
+                "edge_trace": [edge],
+                "conclusion": "measured evidence " * 300,
+            },
+        ],
+    }
+    packed = _bounded(graph, 4500)
+    assert "excerpt" not in packed
+    assert len(json.dumps(packed, ensure_ascii=False)) <= 4500
+    nodes = {n["node_id"]: n for n in packed["nodes"] if "node_id" in n}
+    assert set(nodes) == {"parent", "child"}
+    assert nodes["parent"]["edge_trace"] == [edge]
+    assert (
+        nodes["child"]["parent_variant_id"] == "parent"
+        and nodes["child"]["metric"] == 0.04
+    )
+    obs = _bounded(
+        {
+            "artifact_ids": {"run": "run-id", "variant": "child"},
+            "run": {"metric": 0.04, "stdout": "large output\n" * 2000},
+        },
+        1500,
+    )
+    assert obs["artifact_ids"] == {"run": "run-id", "variant": "child"}
+    assert obs["run"]["metric"] == 0.04 and "excerpt" not in obs
+
+
+def test_score_update_cannot_overwrite_external_pause(tmp_path):
+    contract = make_contract(tmp_path)
+    engine = GraphEvolve(tmp_path / "state", ScriptedLLM([]), project_id="pause")
+    engine._ensure_project_session(contract)
+    external = engine.projects.load_session(engine.project, engine.session_id)
+    engine.projects.update_session(engine.project, external, status="paused")
+    engine.projects.update_session(engine.project, engine.session, last_metric=0.1)
+    saved = engine.projects.load_session(engine.project, engine.session_id)
+    assert saved.status == "paused" and saved.last_metric == 0.1
+    engine.projects.update_session(engine.project, engine.session, status="active")
+    assert (
+        engine.projects.load_session(engine.project, engine.session_id).status
+        == "active"
+    )

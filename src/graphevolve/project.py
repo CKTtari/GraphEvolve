@@ -378,6 +378,12 @@ class ProjectManager:
         last_metric: float | None = None,
         handoff: str | None = None,
     ) -> SessionRecord:
+        # The controller may hold an older in-memory record when a separate CLI
+        # requests a pause. A score/checkpoint update must preserve that request.
+        if status is None:
+            metadata = self._session_dir(project, session.session_id) / "session.json"
+            if metadata.exists():
+                session.status = self.load_session(project, session.session_id).status
         if status is not None:
             session.status = status
         if current_variant_id is not None:

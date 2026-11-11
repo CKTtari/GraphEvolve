@@ -46,28 +46,96 @@ Return one concise ResearchActionArtifact. Explain the consequential choice, inc
 
 
 def _bounded(value: Any, limit: int) -> Any:
-    """Return valid JSON with explicit truncation, never sliced serialized JSON."""
-    text = json.dumps(value, ensure_ascii=False)
-    if len(text) <= limit:
+    """Bound optional detail without converting graph records to JSON fragments."""
+
+    def size(item):
+        return len(json.dumps(item, ensure_ascii=False))
+
+    if size(value) <= limit:
         return value
     if isinstance(value, str):
-        return value[: max(0, limit - 80)] + "\n[truncated; query a smaller range]"
+        marker = "[truncated]"
+        result = value[: max(0, limit - len(marker) - 2)] + marker
+        while size(result) > limit and len(result) > len(marker):
+            result = result[: max(0, (len(result) - len(marker)) // 2)] + marker
+        return result
     if isinstance(value, list):
         result = []
-        for row in value:
-            candidate = [*result, row]
-            if len(json.dumps(candidate, ensure_ascii=False)) > limit:
-                result.append(
-                    {"omitted": len(value) - len(result), "next_offset": len(result)}
-                )
+        for index, row in enumerate(value):
+            omitted = {"omitted": len(value) - index, "next_offset": index}
+            ids = [
+                item.get("node_id") or item.get("candidate_id")
+                for item in value[index:]
+                if isinstance(item, dict)
+            ]
+            if any(ids):
+                omitted["node_ids"] = [identifier for identifier in ids if identifier][
+                    :8
+                ]
+            tail = [omitted] if index < len(value) - 1 else []
+            available = limit - size([*result, *tail]) - 4
+            # Share capacity across neighbors instead of letting the first
+            # verbose node consume the space needed for its parent/path.
+            row_limit = available // (len(value) - index)
+            packed = _bounded(row, row_limit) if row_limit >= 120 else row
+            if size([*result, packed, *tail]) > limit:
+                result.append(omitted)
                 break
-            result.append(row)
+            result.append(packed)
         return result
-    return {
-        "excerpt": text[: max(0, limit - 100)],
-        "truncated": True,
-        "next_step": "Query the referenced artifact or a specific graph node.",
-    }
+    if isinstance(value, dict):
+        # Identity and provenance remain exact. Optional prose/components can shrink;
+        # a caller omits an oversized node rather than damaging its directed trace.
+        protected = {
+            "id",
+            "parent_ids",
+            "node_id",
+            "candidate_id",
+            "variant_id",
+            "parent_variant_id",
+            "evidence_parent_ids",
+            "source",
+            "target",
+            "edge_trace",
+            "artifact_ids",
+            "seeds",
+            "action_id",
+            "policy_version",
+            "metric",
+            "result_kind",
+            "iteration",
+            "status",
+            "omitted",
+            "next_offset",
+            "node_ids",
+        }
+        result = dict(value)
+        blocked = set(protected)
+        shortened = []
+        result["truncated_fields"] = shortened
+        blocked.add("truncated_fields")
+        while size(result) > limit:
+            keys = [
+                key
+                for key, item in result.items()
+                if key not in blocked
+                and isinstance(item, (str, list, dict))
+                and size(item) > 20
+            ]
+            if not keys:
+                break
+            key = max(keys, key=lambda k: size(result[k]))
+            old = result[key]
+            target = max(20, size(old) - max(64, size(result) - limit))
+            new = _bounded(old, target)
+            if size(new) >= size(old):
+                blocked.add(key)
+                continue
+            result[key] = new
+            if key not in shortened:
+                shortened.append(key)
+        return result
+    return value
 
 
 def trace_graph(
