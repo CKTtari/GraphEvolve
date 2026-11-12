@@ -164,7 +164,7 @@ def runtime_manifest(prepared: Path, model: str, budget_seconds: int, max_iterat
     if (prepared/'task/fixed_learner.json').is_file():
         paths.append(prepared/'task/fixed_learner.json')
         sources.append(Path(__file__).with_name('prepare_factor_task.py'))
-    return {"model": model, "framework_version": __version__, "seed": 42, "research_budget_seconds": budget_seconds,
+    manifest = {"model": model, "framework_version": __version__, "seed": 42, "research_budget_seconds": budget_seconds,
             "primary_metric": primary_metric,
             "max_iterations": max_iterations, "python": sys.version.split()[0],
             "cpu_affinity": cpu_affinity,
@@ -174,6 +174,14 @@ def runtime_manifest(prepared: Path, model: str, budget_seconds: int, max_iterat
                         ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")},
             "data_sha256": {str(path): sha256(path) for path in paths},
             "source_sha256": {path.name: sha256(path) for path in sources}}
+    reference_path = Path(__file__).with_name('historical_reference.json')
+    if reference_path.is_file():
+        reference = json.loads(reference_path.read_text(encoding='utf8'))
+        current_hashes = {Path(path).name: value for path, value in manifest['data_sha256'].items()}
+        if (primary_metric == reference['metric']
+                and all(current_hashes.get(name) == value for name, value in reference['data_sha256'].items())):
+            manifest['historical_reference'] = reference
+    return manifest
 
 
 def main() -> None:

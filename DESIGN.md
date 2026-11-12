@@ -1,4 +1,4 @@
-# GraphEvolve design · v0.43
+# GraphEvolve design · v0.44
 
 GraphEvolve performs artifact-level recursive self-improvement: the LLM
 iterates on research questions, implementations and experiment evidence. The

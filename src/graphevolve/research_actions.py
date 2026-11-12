@@ -32,7 +32,11 @@ You may deepen, backtrack, combine, revisit or retire a direction. A probe need 
 For execution, propose candidates and select one by selected_index, or use an archived proposal's candidate_id.
 An existing measured code version is selected via the candidate's parent_variant_id. Evidence citations are distinct.
 Each candidate owns its question and intended additions/replacements/removals. Invariants state necessary comparison
-boundaries. Probe specifies a command, scope, observation to examine, and optional files. Use the task's Python for
+boundaries, not permanent choices for later experiments. Representation and preprocessing are revisable method
+choices. Before repeating additions or pruning, consider whether an earlier transform discarded useful information.
+An evaluation metric's invariance on predictions does not imply the same transform is lossless on model inputs.
+A joint-change result is evidence about the whole change; individual component explanations remain hypotheses.
+Probe specifies a command, scope, observation to examine, and optional files. Use the task's Python for
 Python commands. Set probe.requires_implementation=false to run a diagnostic command directly on a snapshot
 without code edits. Outputs and actual checks return to you; interpret them before choosing another action.
 All local work and token costs share the budget. API waiting is excluded. Query/adjust are also budgeted actions.
