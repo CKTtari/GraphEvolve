@@ -675,3 +675,73 @@ def test_score_update_cannot_overwrite_external_pause(tmp_path):
         engine.projects.load_session(engine.project, engine.session_id).status
         == "active"
     )
+
+
+def test_repeat_declaration_attaches_once_and_execution_can_retire_alternatives(
+    tmp_path,
+):
+    from graphevolve.schemas import CandidateUpdate
+
+    contract = make_contract(tmp_path)
+    selected = change("diagnostic")
+    selected.repeat_reason = "Revisit after new evidence"
+    llm = ScriptedLLM([])
+    engine = GraphEvolve(tmp_path / "state", llm, project_id="single-registration")
+    ResearchController(engine, contract)
+    old_id, _ = engine.graph.attach_proposals(None, [change("alternative")], 1)[0]
+    llm.actions = [
+        ResearchActionArtifact(
+            action="probe",
+            reason="Investigate and clean up an obsolete branch",
+            candidates=[selected],
+            selected_index=0,
+            candidate_updates=[
+                CandidateUpdate(
+                    candidate_id=old_id, status="retired", reason="Superseded"
+                )
+            ],
+            probe=ProbeSpec(
+                command=[sys.executable, "solution.py"],
+                scope="fixture",
+                observation="stdout",
+            ),
+        ),
+        ResearchActionArtifact(action="stop", reason="Done"),
+    ]
+    results = engine.run_research(contract, 120)
+    assert len(results) == 1 and results[0].run.return_code == 0
+    nodes = [
+        n
+        for _, n in engine.graph.graph.nodes(data=True)
+        if n.get("node_type") == "proposal" and n.get("title") == "diagnostic"
+    ]
+    assert len(nodes) == 1 and nodes[0]["status"] == "probe_completed_outcome"
+    assert engine.graph.graph.nodes[old_id]["status"] == "retired"
+    assert (
+        llm.contexts[1]["last_observation"]["candidate_updates"][0]["candidate_id"]
+        == old_id
+    )
+
+
+def test_readonly_probe_needs_no_method_candidate(tmp_path):
+    contract = make_contract(tmp_path)
+    llm = ScriptedLLM(
+        [
+            ResearchActionArtifact(
+                action="probe",
+                reason="Inspect inputs before deciding on a method",
+                probe=ProbeSpec(
+                    requires_implementation=False,
+                    command=[sys.executable, "-c", "print('schema checked')"],
+                    scope="input inspection",
+                    observation="What input schema is available?",
+                ),
+            ),
+            ResearchActionArtifact(action="stop", reason="Done"),
+        ]
+    )
+    engine = GraphEvolve(tmp_path / "state", llm, project_id="no-invented-method")
+    results = engine.run_research(contract, 120)
+    assert len(results) == 1 and results[0].run.metric is None
+    assert results[0].run.return_code == 0 and "schema checked" in results[0].run.stdout
+    assert engine.project.incumbent_metric is None

@@ -37,7 +37,7 @@ Python commands. Set probe.requires_implementation=false to run a diagnostic com
 without code edits. Outputs and actual checks return to you; interpret them before choosing another action.
 All local work and token costs share the budget. API waiting is excluded. Query/adjust are also budgeted actions.
 Predicted gains, information values and proposed explanations are estimates. Use the advisory ranking as one input.
-You can pause, retire or reopen unexecuted proposals using adjust.candidate_updates, with a reason; history stays.
+You can pause, retire or reopen unexecuted proposals with candidate_updates and a reason, alongside any action.
 You can change policy guidance, ranking weights and automatic graph retrieval, request specific graph paths, read
 allowed text files, or inspect referenced artifacts. Policy versions and evidence references are recorded.
 Task/evaluator contracts define permissions and evaluation. Full evaluations alone update the best checkpoint.
@@ -552,8 +552,35 @@ class ResearchController:
 
     def choose_change(self, action: ResearchActionArtifact) -> ChangeRequestArtifact:
         engine = self.engine
-        for change in action.candidates:
+        if (
+            action.action == "probe"
+            and not action.candidates
+            and action.candidate_id is None
+        ):
+            # A read-only diagnostic needs an observation and command, not an
+            # invented method-selection decision. Preserve it as scoped evidence.
+            return ChangeRequestArtifact(
+                title=action.probe.observation[:120],
+                research_question=action.probe.observation,
+                mutation_class="implementation",
+                rationale=action.reason,
+                parent_variant_id=self.parent or engine.project.incumbent_variant_id,
+                allowed_files=self.contract.editable_paths,
+                method={
+                    "family": "diagnostic",
+                    "components": {
+                        "scope": action.probe.scope,
+                        "command": json.dumps(action.probe.command, ensure_ascii=False),
+                    },
+                    "changed_factors": [],
+                },
+            )
+        for index, change in enumerate(action.candidates):
             self.validate_references(change)
+            # The execution service attaches the selected method. Register only
+            # alternatives here so repeat_reason cannot duplicate one action.
+            if index == action.selected_index:
+                continue
             engine.graph.attach_proposals(
                 change.parent_variant_id or engine.project.incumbent_variant_id,
                 [change],
@@ -876,19 +903,21 @@ def run_actions(
                 },
             )
             observation = {}
+            candidate_updates = []
             action_started = decision_started
             version_used = controller.policy_id
             try:
+                if remaining() > 0 and action.candidate_updates:
+                    candidate_updates = controller.update_candidates(
+                        action.candidate_updates
+                    )
                 if remaining() <= 0:
                     observation = {"budget_exhausted_before_execution": True}
                 elif action.action == "stop":
                     stop_reason = action.reason
                 elif action.action == "query":
-                    observation = controller.query(action.query)
+                    observation.update(controller.query(action.query))
                 elif action.action == "adjust":
-                    controller.update_candidates(
-                        action.candidate_updates, validate_only=True
-                    )
                     if action.policy is not None:
                         fixed_size = len(ACTION_INSTRUCTION) + len(
                             json.dumps(contract.llm_context(), ensure_ascii=False)
@@ -913,9 +942,6 @@ def run_actions(
                             "new_policy_version": version,
                             "policy": action.policy.model_dump(mode="json"),
                         }
-                    observation["candidate_updates"] = controller.update_candidates(
-                        action.candidate_updates
-                    )
                 else:
                     change = controller.choose_change(action).model_copy(
                         update={
@@ -1022,6 +1048,8 @@ def run_actions(
                     "action_error": type(exc).__name__,
                     "detail": str(exc)[:1500],
                 }
+            if candidate_updates:
+                observation["candidate_updates"] = candidate_updates
             controller.last_observation = observation
             result_id = engine.store.put(
                 "research_action_result",

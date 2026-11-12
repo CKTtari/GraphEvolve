@@ -509,7 +509,9 @@ class ResearchActionArtifact(BaseModel):
 
     @model_validator(mode='after')
     def validate_action(self) -> ResearchActionArtifact:
-        if self.action in {'probe', 'experiment'}:
+        command_probe = self.action == 'probe' and self.probe is not None and not self.probe.requires_implementation
+        needs_selection = not (command_probe and not self.candidates and self.candidate_id is None and self.selected_index is None)
+        if self.action in {'probe', 'experiment'} and needs_selection:
             if self.candidate_id is None and (self.selected_index is None or self.selected_index >= len(self.candidates)):
                 raise ValueError('execution needs an existing candidate_id or a valid selected_index')
             if self.candidate_id is not None and self.selected_index is not None:
@@ -520,6 +522,4 @@ class ResearchActionArtifact(BaseModel):
             raise ValueError('query needs a ContextQuery')
         if self.action == 'adjust' and self.policy is None and not self.candidate_updates:
             raise ValueError('adjust needs a policy or candidate updates')
-        if self.action != 'adjust' and self.candidate_updates:
-            raise ValueError('candidate updates belong to an adjust action')
         return self
