@@ -949,6 +949,15 @@ def test_frontier_does_not_repeat_measured_method_without_reason(tmp_path: Path)
     graph.set_proposal_priority(repeated_id, 0.5)
     frontier = graph.frontier_changes()
     assert [node_id for node_id, _ in frontier] == [repeated_id]
+    graph.add_node(PathNode(
+        variant_id="repeat-result", iteration=2, title="repeat completed", relation="deepen",
+        mutation_class=MutationClass.IMPLEMENTATION, question="does depth help?",
+        evidence_summary="repeat measured", status="promising", method=change.method))
+    graph.record_outcome(repeated_id, "repeat-result", "promising")
+    assert graph.frontier_changes() == []
+    assert graph.graph.has_edge(repeated_id, "repeat-result")
+    fresh_id = graph.attach_proposals(None, [repeated], iteration=3)[0][0]
+    assert [node_id for node_id, _ in graph.frontier_changes()] == [fresh_id]
 
 
 def test_candidate_contract_preflight_is_small_and_deterministic() -> None:

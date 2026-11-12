@@ -481,6 +481,12 @@ class ExperimentPathGraph:
         for node_id, data in self.graph.nodes(data=True):
             if data.get("node_type") != "proposal" or data.get("status") not in eligible:
                 continue
+            # A repeat reason belongs to one execution intent. Once that intent
+            # has run, a future repeat must be declared as a fresh proposal.
+            if any(self.graph.edges[node_id, target].get("edge_type") == "execution"
+                   or self.graph.edges[node_id, target].get("relation") == "executed_as"
+                   for target in self.graph.successors(node_id)):
+                continue
             row = dict(data)
             row["node_id"] = node_id
             rows.append(row)

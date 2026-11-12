@@ -797,3 +797,29 @@ def test_invalid_pool_update_does_not_block_independent_readonly_probe(tmp_path)
     warning = llm.contexts[1]["last_observation"]["candidate_updates"][0]
     assert warning["applied"] is False and warning["error"]
     assert "unknown-node" not in engine.graph.graph
+
+
+def test_progress_reports_plateau_without_counting_probes_or_limiting_actions(tmp_path):
+    contract = make_contract(tmp_path)
+    engine = GraphEvolve(tmp_path / "state", ScriptedLLM([]), project_id="progress")
+    controller = ResearchController(engine, contract)
+    assert controller.context(120)["progress"]["experiments_since_best"] is None
+    engine.project.incumbent_variant_id = "best"
+    engine.project.incumbent_metric = 0.8
+    for i in range(9):
+        controller.event(
+            "iteration_finished",
+            {
+                "iteration": i + 1,
+                "variant_id": "best" if i == 2 else str(i),
+                "metric": 0.8 if i == 2 else 0.7,
+                "decision": "adopt" if i == 2 else "defer",
+            },
+        )
+    controller.event("probe_finished", {"variant_id": "probe", "metric": 1.0})
+    progress = controller.context(120)["progress"]
+    assert progress["completed_experiments"] == 9
+    assert progress["experiments_since_best"] == 6 and progress["best_iteration"] == 3
+    assert len(progress["recent_results"]) == 6
+    assert progress["recent_results"][0]["iteration"] == 4
+    assert engine.session.status == "active"

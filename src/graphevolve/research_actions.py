@@ -41,6 +41,7 @@ Python commands. Set probe.requires_implementation=false to run a diagnostic com
 without code edits. Outputs and actual checks return to you; interpret them before choosing another action.
 All local work and token costs share the budget. API waiting is excluded. Query/adjust are also budgeted actions.
 Predicted gains, information values and proposed explanations are estimates. Use the advisory ranking as one input.
+An unexecuted candidate's expected_gain=0 may mean an unknown forecast, not measured zero benefit.
 You can pause, retire or reopen unexecuted proposals with candidate_updates and a reason, alongside any action.
 You can change policy guidance, ranking weights and automatic graph retrieval, request specific graph paths, read
 allowed text files, or inspect referenced artifacts. Policy versions and evidence references are recorded.
@@ -438,6 +439,21 @@ class ResearchController:
             "next_offset": query.offset + len(lines),
         }
 
+    def progress(self) -> dict:
+        measured = [event['payload'] for event in self.events()
+                    if event['kind'] == 'iteration_finished'
+                    and event['payload'].get('completed_research', True)
+                    and event['payload'].get('metric') is not None]
+        best = self.engine.project.incumbent_variant_id
+        best_index = next((i for i, row in enumerate(measured) if row.get('variant_id') == best), None)
+        return {
+            'completed_experiments': len(measured),
+            'experiments_since_best': len(measured) - best_index - 1 if best_index is not None else None,
+            'best_iteration': measured[best_index].get('iteration') if best_index is not None else None,
+            'recent_results': [{key: row.get(key) for key in ('iteration', 'variant_id', 'metric', 'decision')}
+                               for row in measured[-6:]],
+        }
+
     def context(self, remaining: int) -> dict:
         engine = self.engine
         policy = self.policy.context
@@ -501,6 +517,7 @@ class ResearchController:
             "working_variant_id": self.parent,
             "best_variant_id": engine.project.incumbent_variant_id,
             "action_counts": counts,
+            "progress": self.progress(),
             "policy_version": self.policy_id,
             "policy": self.policy.model_dump(mode="json"),
             "methods": methods,
@@ -1040,6 +1057,7 @@ def run_actions(
                             engine.project,
                             engine.session,
                             last_metric=result.run.metric,
+                            consecutive_non_improving=controller.progress()['experiments_since_best'] or 0,
                         )
                     if result.run and result.run.budget_exhausted:
                         stop_reason = "budget_exhausted"

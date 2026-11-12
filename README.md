@@ -1,6 +1,6 @@
 # GraphEvolve
 
-**v0.45 · Graph-guided autonomous experimentation**
+**v0.46 · Graph-guided autonomous experimentation**
 
 GraphEvolve lets an LLM propose a research question, choose an experiment,
 write or patch its code, run an independent evaluator, and decide what to try
