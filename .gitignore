@@ -22,6 +22,7 @@ benchmarks/mle_bench_lite_*/private_evaluator/metrics.json
 benchmarks/mle_bench_lite_*/baseline*predictions.csv
 
 # Local caches and Python build output
+/main.pdf
 .pytest_cache/
 .ruff_cache/
 .deepeval/

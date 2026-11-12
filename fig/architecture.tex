@@ -1,0 +1,27 @@
+\begin{tikzpicture}[
+  box/.style={draw=black!55, rounded corners=2pt, align=center,
+              inner sep=5pt, font=\small, minimum height=1.0cm},
+  link/.style={-{Stealth[length=5pt]}, thick, draw=black!65},
+  every node/.style={font=\small}]
+\node[box, text width=2.3cm] (task) at (0,0) {Task and\\ permissions};
+\node[box, text width=3.0cm, fill=blue!5] (research) at (4.0,0)
+  {Research decision\\ query / probe\\ experiment / adjust / stop};
+\node[box, text width=2.7cm] (execution) at (8.3,0)
+  {Implementation\\ scoped edits and repair};
+\node[box, text width=2.5cm] (evaluation) at (12.1,0)
+  {Independent evaluator\\ measured outcomes};
+\node[box, text width=3.0cm, fill=blue!5] (method) at (3.5,-2.0)
+  {Method graph\\ versions and alternatives};
+\node[box, text width=3.1cm, fill=green!5] (memory) at (8.3,-2.0)
+  {Experience graph\\ comparisons and provenance};
+\draw[link] (task) -- (research);
+\draw[link] (research) -- node[above, font=\scriptsize, align=center] {selected\\change} (execution);
+\draw[link] (execution) -- (evaluation);
+\draw[link] (research.south) -- (method.north);
+\draw[link] (method.north west) to[bend left=17]
+  node[left, font=\scriptsize, align=right] {bounded\\ method paths} (research.south west);
+\draw[link] (method.east) -- node[above, font=\scriptsize] {version IDs} (memory.west);
+\draw[link] (evaluation.south) |- (memory.east);
+\draw[link] (memory.north) -- ++(0,0.55) -|
+  node[pos=0.25, above, font=\scriptsize] {relevant evidence} (research.south east);
+\end{tikzpicture}

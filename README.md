@@ -138,6 +138,11 @@ src/graphevolve/       installable Python package
 tests/                core regression tests
 benchmarks/           task contracts, preparation, runners and independent evaluators
   RESULTS.md          current lightweight local evaluation
+docs/                 design, paper plans, evolution log and experiment reports
+main.tex              English ICML working manuscript
+references.bib        manuscript bibliography
+fig/                  paper diagrams, measured figure data and generation script
+paper/                manuscript build script and provisional conference style
 .graphevolve/         generated state beneath each chosen project root (not committed)
 no-use/               local archive of superseded files (not committed)
 ```
@@ -146,7 +151,7 @@ no-use/               local archive of superseded files (not committed)
 under it is intentional; modules group the agents, graphs, execution and storage.
 
 The release number is defined once in `src/graphevolve/_version.py`. Package
-metadata uses `0.18`; the CLI, dashboard and documentation display `v0.18`.
+metadata uses `0.46`; the CLI, dashboard and documentation display `v0.46`.
 
 Older local `.methodtrail` stores are reopened in place when their project ID
 is requested. New projects use `.graphevolve`. Saved experiment IDs and paths
@@ -160,5 +165,23 @@ tasks with the same LLM backbone. They are a lightweight local comparison,
 with documented differences in run length and prior evidence, rather than
 an official leaderboard result.
 
-See [DESIGN.md](DESIGN.md) for the implemented architecture and
-[REFERENCES.md](REFERENCES.md) for source references.
+See [DESIGN.md](docs/DESIGN.md) for the implemented architecture and
+[REFERENCES.md](docs/REFERENCES.md) for source references.
+
+## Paper draft
+
+The manuscript entry is [main.tex](main.tex). The [documentation index](docs/README.md)
+links the current paper plan, measured development results and evolution history.
+The working draft separates completed pilot measurements from planned evaluations.
+
+On this workstation, rebuild figures, bibliography and the PDF from the repository root:
+
+```powershell
+./paper/build.ps1
+```
+
+The script uses the `nlphw` Conda interpreter and TeX Live. Its `-Python` and
+`-TexBin` parameters support other installations. Intermediates stay under
+`cache/paper_build/`; the preview is exported to `main.pdf`. Rebuilding does not
+start experiments or call an API. See [the draft handoff](docs/论文初稿说明_2026-11-12.md)
+for the argument, evidence sources and remaining experiments.

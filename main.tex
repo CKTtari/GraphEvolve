@@ -1,0 +1,529 @@
+% Working manuscript, 2026-11-12. The ICML 2026 style is provisional;
+% replace it with the official 2027 style when that package is released.
+\documentclass{article}
+\usepackage{microtype,graphicx,booktabs}
+\usepackage{hyperref}
+\usepackage{xurl}
+\urlstyle{same}
+\pdfstringdefDisableCommands{\def\\{ }}
+\newcommand{\theHalgorithm}{\arabic{algorithm}}
+\makeatletter
+\def\input@path{{paper/style/}}
+\makeatother
+\usepackage{icml2026}
+\makeatletter
+\renewcommand{\Notice@String}{Working draft, November 12, 2026. Prepared for an ICML 2027 submission; not submitted.}
+\makeatother
+\usepackage{amsmath,amssymb,mathtools}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc}
+\usepackage{array}
+\icmltitlerunning{GraphEvolve: A Self-Evolving System for Financial Research}
+\newcommand{\method}{GraphEvolve}
+\newcommand{\planned}{\textit{Planned}}
+\input{fig/data/comparison.tex}
+\input{fig/data/token_costs.tex}
+\input{fig/data/time_costs.tex}
+\begin{document}
+
+\twocolumn[
+\icmltitle{GraphEvolve: A Self-Evolving System for Financial Research}
+\begin{icmlauthorlist}
+\icmlauthor{Anonymous Authors}{anon}
+\end{icmlauthorlist}
+\icmlaffiliation{anon}{Anonymous Institution}
+\icmlcorrespondingauthor{Anonymous Authors}{}
+\icmlkeywords{autonomous research, quantitative finance, graph memory, LLM agents}
+\vskip 0.3in
+]
+\makeatletter
+\gdef\icmlcorrespondingauthor@text{Anonymous Authors}
+\makeatother
+\printAffiliationsAndNotice{}
+
+\begin{abstract}
+Autonomous financial research requires choosing which implementation to extend and which earlier findings remain relevant under a limited experimental budget.
+An improving score alone does not identify a useful modification: a reported gain may depend on its parent implementation, evaluation protocol, or observation period.
+We propose \method, a self-evolving experimentation system for financial research that separates a method graph of alternatives and executable versions from an experience graph of measured comparisons and their provenance.
+The researcher retrieves bounded, connected evidence around a selected version, receives change-conditioned gain estimates only from compatible comparisons, and chooses whether to inspect, probe, implement, revisit, or stop.
+This design preserves the language model's control over research directions while making the evidence used for each decision explicit.
+In a preliminary fixed-learner stock-selection experiment, \method\ reaches a mean daily RankIC of 0.066391 in eleven completed experiments, compared with 0.065454 for the strongest archived simple-agent run under the same task and composite budget, a relative difference of 1.43\%; we specify a broader controlled evaluation across financial tasks, backbones, and graph ablations.
+\end{abstract}
+
+\section{Introduction}
+Quantitative researchers rarely improve a strategy through a single isolated prediction task.
+They construct candidate signals, inspect failures, modify a feature pipeline or model, and reconsider an earlier approach when new evidence changes its prospects.
+LLM agents can automate parts of this process, including factor generation and joint factor--model optimization \citep{factorminer,alphamemo,rdagent}.
+The resulting research problem is sequential: the value of an experiment depends both on its immediate score and on what it reveals about future modifications.
+
+Three aspects make this process difficult to automate.
+First, the latest implementation need not be the most useful starting point.
+A failed extension may leave a strong parent intact, while an untested alternative becomes attractive after another branch exposes a complementary signal.
+Second, experimental conclusions are conditional.
+Adding a normalization step to one feature set can improve it without establishing that the same step benefits another model or market period.
+Third, a growing research record competes with the next decision for context and compute.
+Sending every previous program and reflection to the model is costly; keeping only the current winner removes information about failed changes and unexplored branches.
+
+These issues motivate a distinction between \emph{what can be tried} and \emph{what has been learned}.
+A version tree represents ancestry but cannot by itself distinguish code inheritance from intellectual dependence.
+A collection of remembered conclusions represents observations but may lose the particular parent and evaluation conditions that made a conclusion meaningful.
+Recent approaches already exploit structured search-process memory, graph evolution, and edit histories \citep{alphamemo,alphaprobe,deltaevolve}.
+The question is therefore not whether to add a graph or a memory module, but how their relations can support a specific research decision without turning an association into an empirical claim.
+
+\method\ is a self-evolving experimentation system: research artifacts, accumulated experience, and project research guidance change through successive observations, while the evaluator and task permissions remain fixed.
+It supports this process with two linked representations.
+The method graph records candidate ideas, executable versions, code ancestry, and explicit relations among alternatives.
+The experience graph records research questions, observations, comparisons, and evidence references.
+Each measured version can have one code parent and several evidence sources.
+This permits a researcher to return to an earlier implementation while incorporating conclusions from other branches, without representing those branches as code ancestors.
+Retrieval follows typed edges around relevant versions and includes the traversed relations in a bounded decision context.
+
+The second mechanism is \emph{change-conditioned evidence for selection}.
+The system compares parent and child on the same evaluation units and protocol, retains heterogeneous changes across time blocks, and restricts numerical gain reuse to compatible parent--change contexts.
+Broader similarities remain available as qualitative evidence rather than becoming transferable numerical rewards.
+An advisory value function combines predicted gain, information value, cost, and failure risk.
+The LLM retains the final choice, including the choice to gather a cheap diagnostic before committing to a complete experiment.
+
+Our intended contributions are two mechanisms and their empirical evaluation:
+\begin{itemize}
+\item A dual-graph research representation and bounded relational retrieval that distinguish implementation lineage from evidence provenance, supporting branching and reconsideration of earlier versions.
+\item Change-conditioned experimental evidence that connects aligned parent--child measurements to research selection, while preserving uncertainty about untested changes and the model's freedom to choose actions.
+\item An evaluation protocol separating signal discovery, joint modeling, and sequential adaptation, with controlled graph ablations and complete local-compute and token accounting. The present draft reports one completed development pilot; the broader comparisons remain planned.
+\end{itemize}
+
+\section{Preliminaries}
+\label{sec:problem}
+\subsection{Budgeted Autonomous Financial Research}
+A task contract $\mathcal T$ specifies the accessible data, an admissible implementation space $\mathcal V$, a fixed evaluator $\mathcal E$, a score direction $s\in\{-1,+1\}$, and an evaluation context $\kappa$.
+The context identifies such conditions as the data split, target horizon, learner configuration, and evaluator version.
+An implementation $v\in\mathcal V$ is an executable research artifact: depending on the contract, it may define a set of financial factors, a feature pipeline, a predictive model, or a combination of these.
+The evaluator produces a primary score $J_\kappa(v)$, unit-level measurements when available, and execution observations.
+We write $F_\kappa(v)=sJ_\kappa(v)$ so that larger values are always preferred.
+
+At decision step $k$, a research policy chooses an action $a_k$ from the task and accumulated observations.
+The output is the best valid fully evaluated version,
+\begin{equation}
+ v^*_K\in\operatorname*{arg\,max}_{v\in\mathcal V_K^{\mathrm{eval}}} F_\kappa(v),
+ \qquad \sum_{k=1}^{K}c(a_k)\leq B,
+ \label{eq:objective}
+\end{equation}
+where $\mathcal V_K^{\mathrm{eval}}$ contains completed admissible evaluations and $B$ is the research budget.
+Partial executions and diagnostics do not enter this set.
+This is an artifact-improvement objective; the agent's own parameters are not updated.
+The policy can revise its project-specific research guidance, but cannot change the task's evaluator, data permissions, or accounting rules.
+
+Our implementation charges local activity and weighted token usage:
+\begin{equation}
+ c(a)=t_{\mathrm{local}}(a)+\frac{60}{r}
+ \bigl(n_u(a)+w_c n_c(a)+w_o n_o(a)\bigr).
+ \label{eq:budget}
+\end{equation}
+Here $n_u$, $n_c$, and $n_o$ count uncached input, cached input, and output tokens, respectively; output includes reported reasoning tokens.
+The conversion rate $r$ and weights are fixed before each comparison.
+API waiting is reported separately from this budget, and wall time remains an efficiency measure.
+Cached context is therefore discounted explicitly rather than treated as free or hidden compute.
+
+\subsection{Financial Prediction Protocol}
+In the initial task, an agent constructs time-valid factors from market observations available after the close of session $t$.
+The prediction target is
+\begin{equation}
+ y_{i,t}=\frac{O_{i,t+2}}{O_{i,t+1}}-1,
+ \label{eq:target}
+\end{equation}
+where $O_{i,t}$ is the opening price of asset $i$.
+This is an open-to-open holding-period return following signal generation.
+Factor construction must respect data availability; a same-day label-free cross-sectional rank is permitted, whereas future-dependent statistics are not.
+For fixed-learner discovery, the evaluator trains the same learner for all submitted feature sets.
+Its score is the mean of daily cross-sectional Spearman correlations:
+\begin{equation}
+ J(v)=\frac{1}{|\mathcal D|}\sum_{t\in\mathcal D}
+ \rho_{\mathrm{S}}\bigl(\widehat{y}_{v,t},y_t\bigr).
+ \label{eq:rankic}
+\end{equation}
+The eligible observations and missing-value policy are evaluator-controlled.
+Portfolio construction, execution costs, and turnover are separate downstream evaluations rather than substitutes for this prediction score.
+
+\subsection{Financial Task Adapter}
+\method\ applies the same research controller to a finance-specific task contract and executable component library.
+The available primitives encode market-data operations directly: chronological splits count complete trading sessions and permit an explicit label-maturity gap; symbol histories can be aligned to an exchange calendar without filling missing sessions; lags and trailing windows operate on that aligned session grid; and rank or $z$-score normalization is computed within each date's cross-section.
+The adapter also exposes date-grouped ranking labels for learning-to-rank models and validates prediction IDs, row alignment, non-finite values, and exclusion of label and key columns when exporting factor matrices.
+These are optional research tools, so the LLM chooses whether and how to use them within the task's data-access rules.
+
+The evaluator gives the research loop a finance-appropriate objective and evidence unit: one mean cross-sectional RankIC observation per trading date, grouped into ordered calendar blocks for parent--child comparisons.
+The comparison therefore asks whether a modification improves the cross-sectional ordering of future returns on the same dates, and whether its observed effect is consistent across periods.
+Its evaluation context records the data and evaluator protocol, market universe, return horizon, and primary metric; numerical gain transfer requires an exact compatible context, code parent, and declared change scope.
+The financial adapter supplies domain semantics; the general researcher supplies experiment selection and evidence retrieval.
+For portfolio-oriented contracts, task interfaces additionally report cost-adjusted return, drawdown, turnover, and trading costs as separate metrics rather than conflating them with predictive RankIC.
+
+\section{Method}
+\label{sec:method}
+\subsection{Separating Alternatives from Evidence}
+\label{sec:graphs}
+\method\ maintains a method graph $G_M=(V_M,E_M)$ and an experience graph $G_E=(V_E,E_E)$ within each research project.
+Figure~\ref{fig:architecture} shows how they support decisions and receive observations.
+
+\paragraph{Method graph.}
+A method node describes either an unexecuted candidate or an observed implementation.
+Its fields include the question, method components, declared changed factors, implementation ID when available, status, and measured score and cost when executed.
+Typed edges encode candidate expansion, execution of a candidate, code lineage, explicit evidence references, and sparse related-method links.
+Stable signatures reduce duplicate candidate intents without merging distinct measured versions.
+An executed intent leaves the pending frontier; an intentional repeat is represented by a new intent and reason.
+Failed and unselected alternatives remain in the graph.
+
+\paragraph{Experience graph.}
+An experience node is a structured experimental card containing the question, modification, observed facts, conclusion, applicable conditions, evaluation context, and links to source artifacts.
+Its edges relate experiences through implementation parents, explicitly cited earlier evidence, and recorded relevance relations.
+Technical failures are stored separately and supplied to execution services; a dependency error is not evidence that a financial hypothesis is ineffective.
+Observed facts and the researcher's interpretation remain separate fields.
+
+\paragraph{Cross-graph identity.}
+Version and artifact IDs connect the graphs.
+For a change $v\leftarrow p$, $p$ is the code parent, while a set $H(v)$ identifies the experiences used to motivate it.
+Members of $H(v)$ need not belong to the code lineage of $p$.
+Thus a sequence of research decisions need not be a chain of code versions: a later experiment can branch from an earlier parent and cite findings from several other branches.
+The graphs are directed, but their full relation sets are not assumed to be acyclic.
+Similarity edges indicate relevance; they do not assert causal influence or measured improvement.
+
+\begin{figure*}[t]
+\centering
+\resizebox{\textwidth}{!}{\input{fig/architecture.tex}}
+\caption{\method\ separates research decisions from execution. The method graph organizes alternatives and implementation relations; the experience graph organizes observations and their provenance. Version IDs link them. The researcher receives bounded graph paths and can select an earlier parent, request a diagnostic, or implement a change. Execution and independent evaluation return observations rather than choosing the research direction.}
+\label{fig:architecture}
+\end{figure*}
+
+\subsection{Change-Conditioned Experimental Evidence}
+\label{sec:paired}
+A comparison is useful only when its measurements support the claimed difference.
+For a parent $p$ and child $v$, we construct a numerical comparison only if both executions are valid, their evaluation contexts and metric names agree, and their unit identifiers match exactly without duplicates.
+The unit-level aggregates must also reproduce the reported primary scores within tolerance.
+If any requirement fails, the comparison records its reason for being unavailable rather than silently intersecting convenient observations.
+
+For aligned unit measurements $m_i$, define
+\begin{equation}
+\begin{aligned}
+ d_i(v,p)&=s\bigl(m_i(v)-m_i(p)\bigr),\\
+ \Delta(v,p)&=\frac{1}{n}\sum_{i=1}^{n}d_i(v,p).
+\end{aligned}
+ \label{eq:paired}
+\end{equation}
+When the evaluator supplies a block assignment $b(i)$, we retain block means $\Delta_b(v,p)$ and whether their signs disagree.
+For financial prediction, units can be trading dates and blocks can be contiguous periods.
+Quarterly summaries in the pilot are one instance of this interface, not a restriction to quarterly strategies.
+The comparison credits the entire declared modification; it does not attribute the gain of a multi-feature change to any individual component.
+
+This evidence is used in two ways.
+First, the researcher sees the magnitude and conditions of the change when assessing whether to retain, extend, or revisit a branch.
+Second, the system can calibrate candidate gain estimates from earlier paired comparisons.
+For tasks with an explicit evaluation context, numerical gain reuse requires that context, the same code parent, and a matching normalized set of declared changed factors and target scope.
+Other related experiments can inform cost, failure risk, or qualitative reasoning, but their scores are not automatically pooled into a transferable gain.
+The rule is intentionally conservative: a promising idea can still be selected without a matched estimate.
+Unknown expected gain is distinct from observed zero gain.
+
+For an eligible evidence set $\mathcal H(c)$, the implementation forms a similarity-weighted gain summary and blends it with the candidate's estimate using a capped confidence weight.
+If the chosen parent trails the global incumbent, the estimated improvement is adjusted for this gap before interpreting its benefit over the best retained version.
+The graph consequently supports both local improvement and comparison against the actual research objective.
+
+\subsection{Bounded Relational Context}
+\label{sec:context}
+Each research decision receives a fixed task-and-action prefix followed by current state and bounded graph views.
+The state includes the working and best versions, remaining budget, latest observation, completed-experiment count, best-result position, and a short measured-progress summary.
+The graph view is not a chronological dump of all previous cards.
+
+Retrieval begins from an explicitly selected version or the current working version, falling back to the incumbent.
+Relevant experience cards are anchored through their version IDs.
+The retriever traverses typed incoming or outgoing edges, subject to configured depth and node limits, and returns both selected nodes and a trace of the traversed edges.
+A query can request other anchors or use lexical matches to locate additional starting points.
+Lexical matching supplements graph traversal; it does not replace the recorded relation paths.
+If no valid anchor exists, a bounded fallback supplies recent graph entries.
+
+The serialized research context has a fixed character limit $C$; actual request tokens are measured separately.
+Required state and identifiers are retained first, and optional descriptions and collections are shortened within the remaining capacity.
+The implementation checks the total serialized size before dispatch.
+This bounds the default view independently of project length, while artifact IDs and query actions allow the researcher to request omitted detail.
+Fixed instructions precede changing observations to preserve reusable request prefixes.
+The coding service has its own scoped execution context and reads code through tools rather than receiving the complete project by default.
+
+\subsection{Evidence-Guided Research Actions}
+\label{sec:actions}
+At each step, the researcher can \emph{query} existing evidence, \emph{probe} a scoped diagnostic, \emph{experiment} on one selected candidate, \emph{adjust} project research guidance or retrieval settings, or \emph{stop}.
+A probe need not produce a primary score; it can test interface validity, data coverage, or a feature assumption before a full evaluation.
+The framework does not require the candidate pool to grow at every step, a fixed number of alternatives, or a complete experiment after every decision.
+
+For pending historical candidates, an advisory value is
+\begin{equation}
+ V(c)=\frac{\alpha\widehat{g}(c)/g_0+\beta I(c)}
+ {1+\gamma\widehat{t}(c)/\max(R,1)+\delta q(c)},
+ \label{eq:value}
+\end{equation}
+where $\widehat{g}$ is predicted improvement over the incumbent, $I$ is estimated information value, $\widehat{t}$ is estimated budget cost, $q$ is failure risk, and $R$ is remaining budget.
+The scale $g_0$ is obtained from positive predicted and observed improvements, with a numerical floor.
+The weights are project policy parameters.
+These estimates are uncertain decision aids, not learned guarantees of information gain.
+The LLM may choose a lower-ranked candidate, propose a new one, or request evidence instead.
+New alternatives are not forced through an exhaustive ranking of all historical nodes.
+
+Progress facts make a plateau visible without imposing a prescribed response.
+A useful branch can be deepened; a stalled branch can be revisited after another discovery; an uncertain direction can receive a small probe.
+There is no rule that several non-improving experiments must terminate research or force a semantically unrelated direction.
+The researcher may revise its project policy through a versioned adjustment, while evaluator rules and budget accounting remain fixed.
+Algorithm~\ref{alg:loop} summarizes the loop.
+
+\begin{algorithm}[t]
+\caption{GraphEvolve research loop}
+\label{alg:loop}
+\begin{algorithmic}[1]
+\STATE Initialize empty project graphs $G_M,G_E$ and budget $B$
+\WHILE{budget remains}
+\STATE Retrieve bounded graph paths and current state
+\STATE Researcher selects an action $a$ and records its context
+\IF{$a$ is query or probe}
+\STATE Execute the scoped action; store observations and links
+\ELSIF{$a$ is experiment}
+\STATE Select code parent and declare change and evidence sources
+\STATE Implement, check, and repair within the task contract
+\IF{a valid full evaluation completes}
+\STATE Build compatible parent--child evidence, if available
+\STATE Persist method outcome and experience card
+\STATE Update the best retained version if improved
+\ELSE
+\STATE Record execution failure without inventing a score
+\ENDIF
+\ELSIF{$a$ is adjust}
+\STATE Save a new project-policy version
+\ELSE
+\STATE \textbf{break}
+\ENDIF
+\STATE Charge local activity and weighted tokens
+\ENDWHILE
+\STATE \textbf{return} best valid fully evaluated version
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Execution and Research Integrity}
+The coding service implements the chosen question through tool-based file inspection and local edits.
+Deterministic checks cover syntax, allowed interfaces, and output structure; implementation review examines whether the relevant changes implement the declared experiment.
+Feedback distinguishes a repairable implementation problem from a declaration that needs research-level revision.
+Technical repair receives the current files and concrete failure evidence; it does not silently replace the question or count as a new research experiment.
+These services provide execution reliability rather than an additional research-selection policy.
+
+The independent evaluator and its private inputs remain outside the generated-code workspace.
+Only completed full evaluations update the best checkpoint.
+Consequently its stored score is non-decreasing in the preferred direction, although the scores of exploratory trials can decline substantially.
+Failed branches and discarded versions are retained so that this guarantee does not erase negative evidence.
+Each formal run begins with an empty project: memory accumulates within that run and is not initialized from previous benchmark solutions.
+
+\section{Experiments}
+\label{sec:experiments}
+\subsection{Research Questions and Planned Evaluation}
+The evaluation is designed to answer four questions.
+\textbf{RQ1:} Does graph-guided research improve the best result obtained under a shared budget?
+\textbf{RQ2:} Do method relations and experience provenance contribute beyond an equally sized flat history?
+\textbf{RQ3:} Does conditioning modification evidence improve branch selection compared with reusing unconditioned scores?
+\textbf{RQ4:} Can evidence accumulated in a sequential research project support adaptation across chronological windows?
+
+\paragraph{Tasks.}
+The planned main matrix contains six instances across three task families and four market panels: fixed-learner factor discovery on CSI~300 and CSI~500; joint feature--model optimization on CSI~1000 and S\&P~500; and sequential chronological research on CSI~300 and S\&P~500.
+The panels cover two markets; overlapping Chinese universes are not counted as independent markets.
+For sequential tasks, each window is exposed in order and only information available at that stage enters the project's graphs.
+The evaluation plan covers point-in-time US data together with joint-model and sequential research protocols.
+
+\paragraph{Comparators.}
+The planned LLM baselines are AlphaMemo, FactorMiner, AlphaPROBE, R\&D-Agent-Quant, and DeltaEvolve \citep{alphamemo,factorminer,alphaprobe,rdagent,deltaevolve}.
+AlphaQCM supplies a non-LLM factor-discovery reference \citep{alphaqcm}; Alpha158 with LightGBM and a train-IC-weighted Alpha158 combination supply two static configurations using Qlib infrastructure \citep{qlib}.
+These methods have different native action spaces.
+Shared fixed-learner tasks will hold prediction and evaluation interfaces constant, while joint-model comparisons will separately identify methods capable of changing the learner.
+An unavailable implementation will be identified as such rather than replaced by a small proxy under the original method's name.
+
+\paragraph{Controls.}
+LLM comparisons will share data availability, model endpoint and settings, allowed tools, evaluator, and composite budget.
+Every method's cached and uncached inputs, output including reasoning, local activity, API wait, and wall time will be reported.
+Budget curves at 10, 20, 40, and 60 equivalent minutes will use completed observations from the same trajectory.
+We plan two backbones and three seeds for formal comparisons, with one-backbone, one-seed runs used for development.
+The full LLM matrix has $6\times6\times2\times3=216$ runs, including \method; the targeted ablations below add 24 runs.
+Non-LLM controls are accounted for separately.
+
+\paragraph{Ablations.}
+Four controlled variants replace the dual-graph context with a flat history, retain only the method graph, retain only the experience graph, or remove the organization of conditional comparisons while keeping both graphs.
+They share the executor, raw feedback access, and context capacity.
+Two representative tasks with three seeds and one backbone give $4\times2\times3=24$ ablation runs.
+This comparison tests evidence organization rather than whether one system is given additional measurements.
+The primary metrics are mean daily RankIC, best-score budget curves, and completion efficiency; fixed portfolio returns after costs and turnover are additional financial metrics.
+Across-run uncertainty and time-series block uncertainty will be reported separately.
+
+\subsection{Completed Development Pilot}
+\label{sec:pilot}
+The current implementation is v0.46.
+The completed pilot uses a CSI~300 fixed-learner factor-discovery task, with 2021--2023 training data, a 2024 search-validation period, and a fixed LightGBM evaluator.
+It uses the configured API model ID \texttt{deepseek-v4.1-flash}, low reasoning effort, and seed 42.
+The learner and local execution use four CPU threads.
+The project begins empty and receives no archived score or solution in its research context.
+
+We compare its trajectory with the strongest archived simple-agent development run, s5.
+That reference uses the same task data, evaluator, configured backbone, and composite-budget limit, verified against stored artifact hashes.
+It is a selected historical development reference rather than a newly sampled paired replicate.
+Both budgets use $B=3600$ seconds, $r=30{,}000$, $w_c=0.1$, and $w_o=3$ in Equation~\ref{eq:budget}.
+The current measurements are search-validation results from this development task; the planned multi-task study will provide the controlled method comparisons and final chronological evaluations.
+
+\begin{table}[t]
+\caption{Measured development results. Local and composite costs are minutes; composite cost includes weighted tokens and excludes API waiting. The reference is the strongest archived simple-agent run.}
+\label{tab:pilot}
+\centering
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{lrrrr}
+\toprule
+Method & Best RankIC & Experiments & Local & Composite\\
+\midrule
+\PilotComparisonRows
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\method\ completes eleven scored experiments and one read-only probe, reaching a best and retained score of 0.066391.
+The archived reference reaches 0.065454 in six experiments.
+The absolute difference is 0.000937, or 1.43\% relative to the reference.
+Table~\ref{tab:pilot} reports their measured costs, and Figure~\ref{fig:progress} shows every completed experimental score rather than only the monotone best curve.
+The planned controlled ablations compare the full system with versions that remove or flatten its graph and evidence mechanisms.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig/pilot_progress.pdf}
+\caption{Measured v0.46 trajectory on the fixed-learner development task. The dashed line is the strongest archived simple-agent score. Returning to a previous implementation preserves the incumbent through unsuccessful trials.}
+\label{fig:progress}
+\end{figure}
+
+\subsection{Trajectory Analysis}
+The first experiment obtains 0.059435 using raw and cross-sectionally ranked features.
+Experiment 3 compresses this representation and drops to 0.033416; the next experiment restores the stronger representation rather than extending the damaged version.
+Experiment 5 reaches 0.060097, followed by two non-improving trials.
+Experiment 8 adds a block of long-horizon momentum and return--volume relation features, reaching 0.066352.
+A later experiment branches from an earlier parent: its score of 0.064319 improves that parent but remains below the incumbent.
+Experiment 11 reaches 0.066391, after which the researcher stops near its budget limit.
+
+This trajectory illustrates how code ancestry, global progress, and comparative evidence inform successive decisions.
+A positive local change can improve its parent while remaining below the global best; a later experiment can then build from either version.
+Experiment 8 changes a feature block containing long-horizon momentum and return--volume relations, and the next best version continues from the stronger research lineage.
+The planned ablations compare how graph paths, evidence relations, and bounded histories affect the choices that produce these trajectories.
+
+\section{Related Work}
+\paragraph{Autonomous research systems.}
+The AI Scientist-v2 organizes hypothesis generation, experimental execution, analysis, and manuscript writing through an agentic research system \citep{aiscientistv2}.
+Agent Laboratory supports literature review, experimentation, and reporting with human feedback \citep{agentlaboratory}.
+We focus on the experimental improvement process: how observations change later research choices and executable artifacts under a shared budget.
+Automatic manuscript production is outside this system's objective.
+Sibyl-AutoResearch explicitly studies how trial signals and recurring process failures should alter later research behavior and harnesses \citep{sibyl}.
+Auto-RecSys separates the accumulation of execution playbooks from the use of experimental outcomes to guide later ideas in long-running recommender research \citep{autorecsys}.
+These systems establish the broader self-evolving-research framing.
+Our paper narrows the question to evidence-supported method selection: how a financial researcher connects executable versions to multiple sourced experiences and reuses measured changes under compatible evaluation conditions.
+The proposed ablations test those mechanisms rather than the general value of adding a memory or iteration loop.
+
+\paragraph{Autonomous quantitative research.}
+FactorMiner combines executable skills with experience memory to search for financial factors \citep{factorminer}.
+AlphaMemo records edit motifs conditioned on parent-factor contexts and uses confidence gating and failure vetoes \citep{alphamemo}.
+This is direct prior work for modification-aware experience.
+AlphaPROBE uses principled retrieval and graph-biased factor evolution \citep{alphaprobe}, while R\&D-Agent-Quant jointly optimizes factors and models \citep{rdagent}.
+AlphaQCM explores a complementary distributional reinforcement-learning approach to factor discovery \citep{alphaqcm}.
+Our focus is the connection between executable-version alternatives, explicit evidence dependencies, aligned modification measurements, and a bounded decision context.
+Our ablations compare this connection with a factor tree, a memory ledger, and flat history under matched execution and context budgets.
+
+\paragraph{Agent memory and program evolution.}
+Agent Workflow Memory abstracts reusable workflows from prior interactions \citep{awm}.
+MRAgent reconstructs useful memory through reasoning over a graph \citep{mragent}.
+DeltaEvolve preserves how and why programs change and uses evolutionary history for subsequent scientific optimization \citep{deltaevolve}.
+These approaches show that graph retrieval and change histories are established design choices.
+\method\ studies a more specific decision setting: a researcher must distinguish a modification's code parent from its evidence sources and decide which measured financial effects can support another experiment under a fixed protocol.
+Unlike a chronological transcript, this representation can revisit a prior implementation without discarding later evidence.
+
+\paragraph{Research agents and financial tooling.}
+AutoML-Agent coordinates full-pipeline model development \citep{automlagent}; ProFinAgent studies structured reasoning and tooling for professional financial tasks \citep{profinagent}.
+These systems motivate reliable execution interfaces, but our target is repeated experimental selection rather than a one-shot financial answer or a single pipeline build.
+Qlib provides quantitative investment infrastructure \citep{qlib}.
+We treat shared data and evaluation components as controlled infrastructure, not as evidence for the research-selection mechanism.
+
+\section{Conclusion}
+We presented \method, a research system that separates method alternatives from experimental experience and links them through implementation and evidence identities.
+Aligned parent--child measurements support conditional numerical evidence, while bounded graph retrieval supplies the surrounding reasoning context.
+The researcher can deepen a branch, return to an earlier version, run a diagnostic, or revise its project guidance without a fixed sequence of research roles.
+The initial financial pilot improves on the strongest archived simple-agent score at a similar composite cost.
+The next step is the specified multi-task, multi-backbone evaluation and controlled removal of each graph and the conditional evidence mechanism.
+
+\section*{Impact Statement}
+This work aims to improve the reliability and efficiency of autonomous financial research.
+Automating search can also accelerate overfitting, obscure invalid data use, or encourage excessive confidence in backtests.
+The implementation preserves evaluation conditions, failed trials, and decision contexts for inspection, and separates research validation from later chronological evaluation.
+Any deployment would require market-specific data rights, transaction-cost modeling, and operational risk controls beyond the prediction experiments studied here.
+
+\bibliography{references}
+\bibliographystyle{paper/style/icml2026}
+
+\clearpage
+\appendix
+\onecolumn
+\section{Reproducibility and Resource Accounting}
+\label{app:resources}
+The draft's numerical tables and score curve are generated from a single exported snapshot in \texttt{fig/data/pilot.json} using \texttt{fig/generate.py}.
+The snapshot records the project, session, completed experiment IDs, and budget ledgers.
+The current project is \texttt{finance-factors-v0.46-20261112-g39-3x}; its session is \texttt{ff82268a65f9477fb31274f6cbbdfd32}.
+The archived reference is \texttt{finance-simple-v0.34-20261110-s5-3x}.
+No new simple-agent run was conducted for this draft.
+Per-method totals are cumulative request usage, not the length of a single model context.
+Counts include execution-service calls as well as research decisions.
+
+\begin{table}[h]
+\caption{Measured token usage for the development comparison. Output includes reasoning. Raw total is input plus output; equivalent tokens are uncached input plus $0.1$ times cached input plus $3$ times output.}
+\centering
+\small
+\resizebox{\textwidth}{!}{\begin{tabular}{lrrrrrr}
+\toprule
+Method & Input & Cached input & Uncached input & Output & Raw total & Equivalent\\
+\midrule
+\PilotTokenRows
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{table}[h]
+\caption{Measured timing in seconds. Composite usage is local activity plus token-equivalent time; elapsed activity is local activity plus API wait. Both methods have a 3,600-second composite limit.}
+\centering
+\small
+\begin{tabular}{lrrrrr}
+\toprule
+Method & Local & API wait & Token-equivalent & Composite & Elapsed activity\\
+\midrule
+\PilotTimeRows
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Evidence Availability and Interpretation}
+The aligned-comparison check requires equality of the complete unit sets, protocol identity, valid execution status, matching metric names, and consistency between unit aggregates and reported primary scores.
+For the daily-mean metric in Equation~\ref{eq:rankic}, these conditions give the identity
+\[
+ \frac{1}{|\mathcal D|}\sum_{t\in\mathcal D}
+ s\bigl(m_t(v)-m_t(p)\bigr)=s\bigl(J(v)-J(p)\bigr).
+\]
+This is an accounting identity for matched observations.
+It prevents a changed evaluation cohort from being silently interpreted as the effect of the declared edit.
+Different-period evidence may still be retrieved for reasoning, but it is not relabeled as an aligned numerical comparison.
+
+\subsection{Implementation Boundary}
+The main loop uses a research decision maker and separate coding, review, and repair services.
+Versioned project guidance can change advisory ranking weights and retrieval direction, depth, and capacity.
+It cannot alter the independent evaluator or authorize access to private labels.
+The default research context limit is 40,000 serialized characters, not 40,000 tokens; token counts are measured from provider usage.
+Protected fields include artifact IDs, scores, and edge references, while optional prose may be shortened.
+The actual decision context and action are archived, allowing inspection of what the model received rather than reconstruction from its answer.
+
+\section{Planned Task and Ablation Matrix}
+\label{app:plan}
+The planned task matrix contains six instances across three financial research settings.
+Each formal run starts from an empty method and experience graph.
+The sequential setting allows memory across ordered windows \emph{within the same run}; independent seeds, tasks, and methods do not share research cards.
+Market splits, membership histories, target definitions, evaluation learners, and trading assumptions will be frozen in versioned manifests before comparison.
+
+The main ablations hold the coding service and observation access fixed, so an experience-graph ablation can still inspect the same raw measurements.
+The flat-history variant has the same context capacity and task contract, and the one-graph variants preserve the other graph's retrieval limits.
+The conditional-evidence ablation removes the paired organization and numerical compatibility mechanism while retaining access to original result artifacts.
+We will separately inspect retrieval relevance, unsupported conclusion reuse, repeated candidate intents, completed evaluations, and the fraction of budget spent on coding and repair.
+These diagnostics distinguish an improvement in research selection from a change in execution quality or accounting.
+
+\end{document}

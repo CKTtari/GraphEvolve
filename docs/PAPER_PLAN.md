@@ -1,5 +1,7 @@
 # GraphEvolve paper plan · draft v0.1
 
+Current planning entry (2026-11-12): [ICML 2027 research and writing plan v0.2](ICML2027研究与写作计划_v0.2.md). The material below preserves the earlier plan and its historical implementation status; it does not override the updated financial scope, resource protocol or no-new-simple-agent policy.
+
 Status: working research plan, 2026-11-02. Target: ICML research track; the
 official submission dates must be verified. This document distinguishes the
 implemented system from proposed experiments and unverified hypotheses.

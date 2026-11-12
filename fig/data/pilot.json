@@ -1,0 +1,135 @@
+{
+  "metric": "rank_ic",
+  "task": "fixed_learner_factor_discovery",
+  "note": "Development pilot; archived s5 is a selected historical reference.",
+  "framework_version": "0.46",
+  "project_id": "finance-factors-v0.46-20261112-g39-3x",
+  "session_id": "ff82268a65f9477fb31274f6cbbdfd32",
+  "rounds": [
+    {
+      "iteration": 1,
+      "metric": 0.05943475744008498,
+      "variant_id": "3e40df426d80431681a8d6ad6098fee9",
+      "decision": "adopt"
+    },
+    {
+      "iteration": 2,
+      "metric": 0.058939536377883066,
+      "variant_id": "de9ed3da15124bcaad132db25685dc94",
+      "decision": "defer"
+    },
+    {
+      "iteration": 3,
+      "metric": 0.03341576096441615,
+      "variant_id": "f5c9b2ff8ea842c7988584426c696055",
+      "decision": "defer"
+    },
+    {
+      "iteration": 4,
+      "metric": 0.05949030013703674,
+      "variant_id": "916c5a0959c34aba93d631cace16e0cf",
+      "decision": "adopt"
+    },
+    {
+      "iteration": 5,
+      "metric": 0.06009737934383102,
+      "variant_id": "e641cad28e374c0ca41690d6c15a9cb9",
+      "decision": "adopt"
+    },
+    {
+      "iteration": 6,
+      "metric": 0.059485148378697256,
+      "variant_id": "e463bb51aa36489dbc005a11933a68eb",
+      "decision": "defer"
+    },
+    {
+      "iteration": 7,
+      "metric": 0.0598356355154166,
+      "variant_id": "a90200d8ed7b4de39c7beb761d70c685",
+      "decision": "defer"
+    },
+    {
+      "iteration": 8,
+      "metric": 0.06635249436066679,
+      "variant_id": "8e584a6fd4274d81a5b3e5fac3a067c4",
+      "decision": "adopt"
+    },
+    {
+      "iteration": 9,
+      "metric": 0.06431897492971482,
+      "variant_id": "7fe46c9a35124d85b0fa92fce2394163",
+      "decision": "defer"
+    },
+    {
+      "iteration": 10,
+      "metric": 0.06573761684258496,
+      "variant_id": "59f3dc5aa6e34364823e2cbe559ada7b",
+      "decision": "defer"
+    },
+    {
+      "iteration": 11,
+      "metric": 0.06639132600902817,
+      "variant_id": "983d012032e944b990b55f2263e192e2",
+      "decision": "adopt"
+    }
+  ],
+  "graph_budget": {
+    "local_seconds": 716.0363117999841,
+    "api_wait_seconds": 2406.5783351000173,
+    "limit_seconds": 3600,
+    "tokens": {
+      "equivalent_tokens_per_minute": 30000.0,
+      "input_tokens": 2268894,
+      "cached_tokens": 1707776,
+      "output_tokens": 229115,
+      "equivalent_tokens": 1419240.6,
+      "equivalent_seconds": 2838.4812
+    }
+  },
+  "reference": {
+    "task_id": "finance-fixed-learner-factor-discovery",
+    "method": "simple_agent",
+    "project_id": "finance-simple-v0.34-20261110-s5-3x",
+    "metric": "rank_ic",
+    "best_metric": 0.06545425402970442,
+    "best_iteration": 4,
+    "best_variant_id": "6f47dc11d5d041e781e723fe6cf54675",
+    "model": "deepseek-v4.1-flash",
+    "seed": 42,
+    "budget": {
+      "local_seconds": 732.3421325001982,
+      "api_wait_seconds": 2351.638592099771,
+      "limit_seconds": 3600,
+      "tokens": {
+        "equivalent_tokens_per_minute": 30000.0,
+        "input_tokens": 3116944,
+        "cached_tokens": 2585216,
+        "output_tokens": 205195,
+        "equivalent_tokens": 1405834.6,
+        "equivalent_seconds": 2811.6692
+      },
+      "stop_reason": "researcher_stop",
+      "completed_rounds": 6
+    },
+    "data_sha256": {
+      "manifest.json": "1a29c1f637b328646709c03bec3765446db88ecb3f02f37f869afefcd2984a05",
+      "train.parquet": "50c22268d9a706fab1b5eee22a278a176a3ae4bd430f1d29728bd96666d89035",
+      "test.parquet": "c16ebda46b46e16198d3291f38be144b00809623dd3f856d60441579b8051a81",
+      "evaluate.py": "937ca9ec8f23b860d1b01cbeacff38e7e6a38245c78503b1e0c49c801fa8244b",
+      "test_labels.csv": "309b69c9f7a77570c849191d2eafdb935674b0b22df0578a14f7725a82caee36",
+      "finance_components.py": "830756689d9646750abdae014c3f59e97fda32b4896dd954472b456fcfe208f9",
+      "component_catalog.json": "2a38f3508bdf1bbdebff0b39b887d7ce3e97169ce7623da84350ceeaa936db2c",
+      "history.parquet": "89b5280312fe58380c943ed8d36f43930c15a5d4eeb3ca5725274dfd41e21c86",
+      "seed_factors.json": "06c6fc92d00dca24c2ef8669ac5048bb01b05d564ac166f0cffdba04e6b50135",
+      "rank_eval.py": "fcd52431597f3e6e26228dc182c9e7b74e383acb62a1689b31a068d7c5afe7b9",
+      "portfolio_eval.py": "14587d1991723d92719c45be7a1895705fe4544fac105c58a5709bb9b096e39e",
+      "signal_rows.parquet": "58f9c045a1ba1336f2a2b793efe981dff872975ba3959f677d974a1ee120f4b9",
+      "portfolio_config.json": "b8e339b90d8a091f6360a4047dd5dbd87a5a427fa0065f63d3947d29706b136b",
+      "evidence_context.json": "ea91618bd926ba0e6baa1a9f802002609cffb40b89f458f11892b7896b4b7e10",
+      "score_predictions.py": "d21b4563dc132a47977eff8c665b93a91cce5d72549bc7b9561b3c107647e88e",
+      "fixed_learner.json": "cb599410b1ed946d5f983c875d6187856aa48c6b7186a893f0dcedf39ea5b03a",
+      "training_labels.npz": "a90f4aaff752f89959a7784be3c6a873513610f1a86b8b3eaad4d900c9385892"
+    },
+    "reuse_policy": "Frozen historical reference. No new simple-agent runs. This reference is for development reporting, not an Agent input."
+  }
+}
