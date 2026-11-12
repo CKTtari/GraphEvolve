@@ -2402,4 +2402,15 @@ class GraphEvolve:
             },
             "artifacts": self.store.recent(limit=500),
         }
+        # Decision evidence must survive the general artifact display limit.
+        known = {item['id'] for item in payload['artifacts']}
+        for event in payload['events']:
+            if event['kind'] not in {'research_context', 'research_action_started'}:
+                continue
+            identifier = event['payload'].get('artifact_id') or event['payload'].get('action_id')
+            if identifier and identifier not in known:
+                artifact = self.store.get(identifier)
+                if artifact:
+                    payload['artifacts'].append(artifact)
+                    known.add(identifier)
         return write_dashboard(target, payload)

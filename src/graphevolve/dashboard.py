@@ -14,9 +14,50 @@ from typing import Any
 from ._version import __version__
 
 
+def decision_candidates(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """Reconstruct what was presented/proposed, without inventing an LLM ranking."""
+    artifacts = {item['id']: item for item in payload.get('artifacts', []) if item.get('id')}
+    context = {}
+    completed = 0
+    result = []
+    for event in payload.get('events', []):
+        data = event.get('payload', {})
+        if event['kind'] == 'research_context':
+            context = artifacts.get(data.get('artifact_id'), {}).get('payload', {}).get('context', {})
+        elif event['kind'] == 'iteration_finished' and data.get('completed_research', True):
+            completed += 1
+        elif event['kind'] == 'research_action_started' and data.get('action') in {'probe', 'experiment'}:
+            action = artifacts.get(data.get('action_id'), {}).get('payload', {}).get('decision')
+            if action is None:
+                continue
+            rows = []
+            omitted = 0
+            pending = context.get('pending', [])
+            for item in pending if isinstance(pending, list) else []:
+                if 'change' not in item:
+                    omitted += int(item.get('omitted', 0))
+                    continue
+                rows.append({'candidate': item['change'], 'source': '历史候选',
+                             'candidate_id': item.get('candidate_id'),
+                             'priority': item.get('advisory_priority'),
+                             'selected': item.get('candidate_id') == action.get('candidate_id')})
+            for index, candidate in enumerate(action.get('candidates', [])):
+                rows.append({'candidate': candidate, 'source': '本次新增', 'priority': None,
+                             'selected': action.get('selected_index') == index})
+            if action.get('candidate_id') and not any(row['selected'] for row in rows):
+                rows.append({'candidate': {'title': action['candidate_id']}, 'source': '按 ID 选择',
+                             'candidate_id': action['candidate_id'], 'priority': None, 'selected': True})
+            if rows:
+                result.append({'iteration': completed + 1, 'action_index': data.get('action_index'),
+                               'action_id': data.get('action_id'), 'reason': action.get('reason', ''),
+                               'rows': rows, 'omitted': omitted})
+    return result
+
+
 def write_dashboard(target: str | Path, payload: dict[str, Any]) -> Path:
     target_path = Path(target)
     target_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {**payload, 'decision_candidates': decision_candidates(payload)}
     data = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
     project_id = escape(str(payload.get("project", {}).get("project_id", "local")))
     release = __version__
@@ -393,6 +434,8 @@ function renderScoreChart(){
 }
 function renderCandidatePanel(){
   const box=$('candidatePanel'); box.replaceChildren();
+  const decisions=DATA.decision_candidates||[];
+  if(decisions.length){renderDecisionCandidates(box,decisions);return;}
   const heading=document.createElement('h3'); heading.textContent='每轮候选方法排序'; box.appendChild(heading);
   const all=prioritySeries();
   let selected=round==='all'?all.at(-1):all.filter(item=>String(item.iteration)===String(round)).at(-1);
@@ -404,7 +447,7 @@ function renderCandidatePanel(){
   const source=document.createElement('div'); source.className='candidate-summary';
   const newCount=rows.filter(row=>{const node=methodNodes.find(item=>nodeIds(item).includes(String(row.candidate?.variant_id))); return node && Number(node.iteration)===Number(selected.iteration);}).length;
   const oldCount=rows.length-newCount;
-  source.textContent=`第${selected.iteration}轮实际排序 ${rows.length} 个候选：本轮新增 ${newCount} 个，历史候选/回溯分支 ${oldCount} 个。${rows.length<4?'当前少于4个可比较候选。':'已达到至少4个候选的比较要求。'}${round==='all'?'（当前显示最近一轮；选择轮次可查看对应批次）':''}`;
+  source.textContent=`第${selected.iteration}轮存档排序 ${rows.length} 个候选：本轮新增 ${newCount} 个，历史候选/回溯分支 ${oldCount} 个。${round==='all'?'（当前显示最近一轮；选择轮次可查看对应批次）':''}`;
   box.appendChild(source);
   const wrap=document.createElement('div'); wrap.className='candidate-table-wrap';
   const table=document.createElement('table'); table.className='candidate-table';
@@ -424,6 +467,27 @@ function renderCandidatePanel(){
     body.appendChild(tr);
   });
   table.appendChild(body); wrap.appendChild(table); box.appendChild(wrap);
+}
+function renderDecisionCandidates(box,decisions){
+  const heading=document.createElement('h3');heading.textContent='研究决策候选与选择';box.appendChild(heading);
+  const selected=round==='all'?decisions.at(-1):decisions.filter(d=>String(d.iteration)===String(round)).at(-1);
+  if(!selected){const empty=document.createElement('p');empty.textContent='该轮暂无研究决策候选记录';box.appendChild(empty);return;}
+  const rows=selected.rows, oldCount=rows.filter(r=>r.source==='历史候选').length, newCount=rows.filter(r=>r.source==='本次新增').length;
+  const summary=document.createElement('p');summary.className='chart-note';
+  summary.textContent=`第${selected.iteration}轮 · 动作${selected.action_index} · 收到历史候选 ${oldCount} 个，本次新增 ${newCount} 个，选择执行 ${rows.filter(r=>r.selected).length} 个。${selected.omitted?`另有 ${selected.omitted} 个摘要因上下文容量省略。`:''}列表按来源展示；历史优先级是系统建议，LLM 未返回完整排序。`;
+  box.appendChild(summary);
+  const table=document.createElement('table');table.className='candidate-table';
+  const head=document.createElement('thead');head.innerHTML='<tr><th>来源</th><th>候选方法</th><th>关系</th><th>历史建议优先级</th><th>本次选择</th></tr>';table.appendChild(head);
+  const body=document.createElement('tbody');
+  rows.forEach(row=>{
+    const c=row.candidate||{},tr=document.createElement('tr');if(row.selected)tr.className='candidate-selected';
+    const values=[row.source,c.title||c.method?.family||row.candidate_id||'未命名方法',c.relation||'',row.priority!=null&&Number.isFinite(Number(row.priority))?Number(row.priority).toFixed(4):'—',row.selected?'已选定':'未选定'];
+    values.forEach((value,index)=>{const td=document.createElement('td');td.textContent=value;if(index===1){td.className='candidate-title';td.title=String(value);}tr.appendChild(td);});
+    tr.onclick=()=>renderDetails('研究候选',c.title||'候选',{...c,source:row.source,candidate_id:row.candidate_id,advisory_priority:row.priority,selected:row.selected});
+    body.appendChild(tr);
+  });
+  table.appendChild(body);const wrap=document.createElement('div');wrap.className='candidate-table-wrap';wrap.appendChild(table);box.appendChild(wrap);
+  const reason=document.createElement('p');reason.className='chart-note';reason.textContent=`选择理由：${selected.reason}`;box.appendChild(reason);
 }
 function layout(nodes, edges){
   const positions=new Map(), points=new Map(), groups=[...new Set(nodes.map(groupKey))];
