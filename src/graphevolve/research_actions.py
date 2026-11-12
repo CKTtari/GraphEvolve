@@ -621,14 +621,13 @@ class ResearchController:
         # Validate the complete batch before mutating any node.
         for update in updates:
             node = graph.nodes.get(update.candidate_id, {})
-            if node.get("node_type") != "proposal" or node.get("status") not in {
-                "proposed",
-                "ranked",
-                "paused",
-                "retired",
-            }:
+            executed = update.candidate_id in graph and any(
+                graph.edges[update.candidate_id, target].get("edge_type") == "execution"
+                for target in graph.successors(update.candidate_id)
+            )
+            if node.get("node_type") != "proposal" or (executed and update.status == "active"):
                 raise ValueError(
-                    "Only unexecuted project proposals can be paused, retired or reopened"
+                    "Only project proposals can be updated; an executed proposal cannot be reopened as unexecuted"
                 )
         if validate_only:
             return []

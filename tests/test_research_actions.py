@@ -572,6 +572,24 @@ def test_candidate_dispositions_and_execution_edges_are_real(tmp_path):
         )
     )["nodes"]
     assert {row["node_id"] for row in edges} == {candidate_id, "result"}
+    controller.update_candidates(
+        [
+            CandidateUpdate(
+                candidate_id=candidate_id, status="retired", reason="Already evaluated"
+            )
+        ]
+    )
+    assert engine.graph.graph.nodes[candidate_id]["status"] == "retired"
+    assert engine.graph.graph.has_edge(candidate_id, "result")
+    assert engine.graph.graph.nodes["result"]["node_type"] == "outcome"
+    with pytest.raises(ValueError, match="unexecuted"):
+        controller.update_candidates(
+            [
+                CandidateUpdate(
+                    candidate_id=candidate_id, status="active", reason="Invalid rerun"
+                )
+            ]
+        )
 
 
 def test_saved_policy_and_unfinished_intent_restore_without_reexecution(tmp_path):
