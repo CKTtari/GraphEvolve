@@ -1157,9 +1157,13 @@ This is the first implementation without a parent predictor. Model and preproces
 implement the selected method are in scope; still enforce the task and declared invariants."""
         else:
             instruction += """
-This extends the immutable parent. Preserve unrequested components. An ablate relation must name the
-removed component and preserve retained ones; other redesigns must explicitly authorize replacements/removals
-through the method map, changed factors, rationale and invariants. Never silently relabel the experiment."""
+This extends the immutable parent. Preserve unrequested components. Determine authorized changes from the
+research question, method map, changed factors and explicit invariants together. If both removals and replacements
+are explicitly requested, assess that compound experiment against its declared scope. A coarse relation label or
+stale selection-status sentence alone is not a blocking implementation defect; report the labeling inconsistency
+in checks/candidate_adjustments without silently relabeling it. A pure ablation preserves explicitly retained
+components; an actual conflict with a preservation invariant still requires replan. Do not demand exhaustive
+factor-name lists when the requested removal scope is already unambiguous from the declaration and diff."""
         reviews = []
         packets = _review_packets(repair_diff if repair_mode else diff, repo_context,
                                   repair_parent_context if repair_mode else (parent_context or []))

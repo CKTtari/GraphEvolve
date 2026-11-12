@@ -911,9 +911,12 @@ def run_actions(
             version_used = controller.policy_id
             try:
                 if remaining() > 0 and action.candidate_updates:
-                    candidate_updates = controller.update_candidates(
-                        action.candidate_updates
-                    )
+                    try:
+                        candidate_updates = controller.update_candidates(action.candidate_updates)
+                    except ValueError as exc:
+                        # Optional pool bookkeeping is independent of a valid
+                        # experiment. Invalid references mutate no candidate.
+                        candidate_updates = [{"error": str(exc), "applied": False}]
                 if remaining() <= 0:
                     observation = {"budget_exhausted_before_execution": True}
                 elif action.action == "stop":

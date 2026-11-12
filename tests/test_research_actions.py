@@ -763,3 +763,37 @@ def test_readonly_probe_needs_no_method_candidate(tmp_path):
     assert len(results) == 1 and results[0].run.metric is None
     assert results[0].run.return_code == 0 and "schema checked" in results[0].run.stdout
     assert engine.project.incumbent_metric is None
+
+
+def test_invalid_pool_update_does_not_block_independent_readonly_probe(tmp_path):
+    from graphevolve.schemas import CandidateUpdate
+
+    contract = make_contract(tmp_path)
+    llm = ScriptedLLM(
+        [
+            ResearchActionArtifact(
+                action="probe",
+                reason="Inspect current inputs",
+                candidate_updates=[
+                    CandidateUpdate(
+                        candidate_id="unknown-node",
+                        status="retired",
+                        reason="Stale reference",
+                    )
+                ],
+                probe=ProbeSpec(
+                    requires_implementation=False,
+                    command=[sys.executable, "-c", "print('checked')"],
+                    scope="input schema",
+                    observation="Confirm inputs",
+                ),
+            ),
+            ResearchActionArtifact(action="stop", reason="Done"),
+        ]
+    )
+    engine = GraphEvolve(tmp_path / "state", llm, project_id="optional-bookkeeping")
+    results = engine.run_research(contract, 120)
+    assert len(results) == 1 and results[0].run.return_code == 0
+    warning = llm.contexts[1]["last_observation"]["candidate_updates"][0]
+    assert warning["applied"] is False and warning["error"]
+    assert "unknown-node" not in engine.graph.graph
