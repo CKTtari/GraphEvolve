@@ -45,7 +45,10 @@ def make_contract(prepared: Path) -> TaskContract:
             'history.parquet supplies earlier unlabeled observations. Features are available after signal-day '
             'close; target is open_t+2/open_t+1-1. Missing symbol sessions must not be treated as consecutive '
             'market sessions. Reindex each symbol to the union trading-session calendar before shifts or rolling '
-            'windows; inserted missing observations stay NaN. Rolling over observed rows alone bridges gaps. '
+            'windows; inserted missing observations stay NaN. Compute shifts and rolling windows directly '
+            'on that reindexed calendar series. Do not drop or filter missing rows before a time-series '
+            'operator and then scatter results back: that bridges missing sessions. min_periods may allow '
+            'NaNs inside a fixed calendar window but must not extend that window to older observations. '
             'Same-date label-free cross-sectional transforms may use that date\'s observed inputs, including test '
             'dates; this is distinct from fitting a predictive estimator on evaluation dates or labels. '
             'Training diagnostics must fit earlier dates and validate later dates, with '
@@ -95,6 +98,8 @@ def prepare(source: Path, target: Path) -> dict:
     (target/'task/component_catalog.json').write_text(json.dumps(component_catalog(), indent=2), encoding='utf8')
     shutil.move(private/'evaluate.py', private/'score_predictions.py')
     shutil.copy2(Path(__file__).with_name('evaluate_fixed_factors.py'), private/'evaluate.py')
+    shutil.copy2(Path(__file__).with_name('learner_profiles.py'), private/'learner_profiles.py')
+    shutil.copy2(Path(__file__).with_name('learner_profiles.py'), target/'task/learner_profiles.py')
     config = {'estimator': 'lightgbm.LGBMRegressor',
               'target': 'per-training-date z-score, sample standard deviation (ddof=1)',
               'parameters': {'n_estimators': 300, 'learning_rate': 0.05, 'num_leaves': 31, 'max_depth': 8,

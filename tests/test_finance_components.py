@@ -8,6 +8,25 @@ import pandas as pd
 import pytest
 
 
+def test_conditional_rolling_std_matches_window_reference_with_gaps():
+    from benchmarks.finance_probe.components.finance_components import (
+        conditional_rolling_std,
+    )
+
+    values = pd.Series([np.nan, 1., 2., -1., np.nan, 4., -3., 2., -1., -2., 5., 0.])
+    groups = pd.Series(['a'] * 7 + ['b'] * 5)
+    for positive in (True, False):
+        condition = values > 0 if positive else values < 0
+        result = conditional_rolling_std(values, groups=groups, condition=condition,
+                                         window=5, min_periods=3, min_selected=2)
+        def reference(window, positive=positive):
+            selected = window[window > 0] if positive else window[window < 0]
+            return selected.std(ddof=1) if len(selected) >= 2 else np.nan
+        expected = values.groupby(groups).transform(
+            lambda s: s.rolling(5, min_periods=3).apply(reference, raw=True))
+        pd.testing.assert_series_equal(result, expected, rtol=1e-10, atol=1e-12)
+
+
 def test_factorminer_export_fills_empty_admission_set_from_training_statistics():
     path = Path(__file__).resolve().parents[1] / 'benchmarks/finance_probe/run_factorminer_common.py'
     spec = importlib.util.spec_from_file_location('factorminer_common', path)
@@ -39,6 +58,24 @@ def _components():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def test_factor_matrix_sparse_dates_preserve_order_and_reject_bad_keys():
+    from benchmarks.finance_probe.factor_function_entry import factor_matrix
+
+    factors = pd.DataFrame({'date': pd.to_datetime(['2024-01-01']*2+['2024-01-02']*2),
+                            'symbol': ['a', 'b']*2, 'x': [1., np.nan, 3., 4.]})
+    rows = factors.iloc[[3, 1, 3]][['date', 'symbol']]
+    before = factors.copy(deep=True)
+    expected = factors.set_index(['date', 'symbol']).reindex(pd.MultiIndex.from_frame(rows)).to_numpy(dtype=np.float32)
+    matrix, columns = factor_matrix(factors, rows)
+    np.testing.assert_array_equal(matrix, expected)
+    assert columns == ['x']
+    pd.testing.assert_frame_equal(factors, before)
+    with pytest.raises(ValueError, match='exactly one'):
+        factor_matrix(pd.concat([factors, factors.iloc[:1]]), rows)
+    with pytest.raises(ValueError, match='exactly one'):
+        factor_matrix(factors, rows.assign(symbol='missing'))
 
 
 def test_session_gap_rank_isolation_and_prediction_integrity():
@@ -110,6 +147,25 @@ def test_normalization_is_per_date_and_preserves_missing_and_constant_values():
     changed.loc[3:, 'x'] = 0.
     pd.testing.assert_frame_equal(z.iloc[:3], c.cross_sectional_normalize(changed, date_column='date',
         columns=['x', 'constant'], method='zscore', clip_quantiles=(0., 1.)).iloc[:3])
+
+
+@pytest.mark.parametrize('ddof', [0, 1])
+def test_builtin_normalization_matches_callback_reference_with_clipping(ddof):
+    c = _components()
+    rng = np.random.default_rng(42)
+    frame = pd.DataFrame({'date': np.repeat(np.arange(8), 20), 'x': rng.normal(size=160),
+                          'constant': np.ones(160)})
+    frame.loc[[1, 20, 44], 'x'] = np.nan
+    columns = ['x', 'constant']
+    values = frame[columns]
+    grouped = values.groupby(frame.date, sort=False)
+    values = values.clip(lower=grouped.transform(lambda s: s.quantile(.05)),
+                         upper=grouped.transform(lambda s: s.quantile(.95)))
+    grouped = values.groupby(frame.date, sort=False)
+    expected = (values-grouped.transform('mean'))/grouped.transform(lambda s: s.std(ddof=ddof)).replace(0, np.nan)
+    actual = c.cross_sectional_normalize(frame, date_column='date', columns=columns,
+        method='zscore', ddof=ddof, clip_quantiles=(.05, .95))
+    pd.testing.assert_frame_equal(actual, expected, rtol=1e-10, atol=1e-12)
 
 
 def test_catalog_parameters_and_relevance_work_with_native_ranker():

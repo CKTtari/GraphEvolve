@@ -7,6 +7,8 @@ the filesystem while a run is paused or after it finishes.
 from __future__ import annotations
 
 import json
+import math
+import re
 from html import escape
 from pathlib import Path
 from typing import Any
@@ -14,14 +16,54 @@ from typing import Any
 from ._version import __version__
 
 
+def score_summary(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """Separate forward-stream results from the best same-window measurement."""
+    stream = payload.get('stream_progress') or {}
+    aggregate = stream.get('aggregate') or {}
+    cards = []
+    if aggregate.get('rank_ic') is not None:
+        cards.append({'key': 'stream_rank_ic', 'label': '全时间流 RankIC',
+                      'value': aggregate['rank_ic'],
+                      'detail': f"已结算 {aggregate.get('scored_dates', 0)} 个预测日"})
+    if aggregate.get('rank_icir') is not None:
+        cards.append({'key': 'stream_rank_icir', 'label': '全时间流 RankICIR',
+                      'value': aggregate['rank_icir'], 'detail': '逐日 RankIC 均值 / 样本标准差（未年化）'})
+    if stream and 'maximize_metric' in stream:
+        nodes = [node for node in payload.get('method_graph', {}).get('nodes', [])
+                 if node.get('node_type') == 'outcome' and node.get('result_kind', 'experiment') == 'experiment'
+                 and node.get('status') != 'failed' and isinstance(node.get('metric'), (int, float))
+                 and math.isfinite(node['metric'])]
+        if nodes:
+            latest = max(node.get('evaluation_context', {}).get('available_at', '') for node in nodes)
+            current = [node for node in nodes
+                       if node.get('evaluation_context', {}).get('available_at', '') == latest]
+            # Different protocol IDs on the same date still describe different
+            # comparisons. Use the latest recorded protocol, never pool them.
+            condition = current[-1].get('evaluation_context', {})
+            current = [node for node in current if node.get('evaluation_context', {}) == condition]
+            best = (max if stream['maximize_metric'] else min)(current, key=lambda node: node['metric'])
+            cards.append({'key': 'validation_best', 'label': '最近研究窗口最佳 ' + stream.get('metric_name', '主指标'),
+                          'value': best['metric'], 'variant_id': best.get('variant_id', best.get('id')),
+                          'detail': f"{condition.get('evaluation_start', '?')} 至 {condition.get('evaluation_end', '?')}"})
+    elif payload.get('project', {}).get('incumbent_metric') is not None:
+        cards.append({'key': 'validation_best', 'label': '当前最佳研究分数',
+                      'value': payload['project']['incumbent_metric'], 'detail': '当前评测条件下的最佳有效版本'})
+    return cards
+
+
 def decision_candidates(payload: dict[str, Any]) -> list[dict[str, Any]]:
     """Reconstruct what was presented/proposed, without inventing an LLM ranking."""
     artifacts = {item['id']: item for item in payload.get('artifacts', []) if item.get('id')}
     context = {}
     completed = 0
+    stage = None
     result = []
     for event in payload.get('events', []):
         data = event.get('payload', {})
+        if event.get('stage_index') != stage:
+            completed = 0
+            context = {}
+            stage = event.get('stage_index')
         if event['kind'] == 'research_context':
             context = artifacts.get(data.get('artifact_id'), {}).get('payload', {}).get('context', {})
         elif event['kind'] == 'iteration_finished' and data.get('completed_research', True):
@@ -49,21 +91,121 @@ def decision_candidates(payload: dict[str, Any]) -> list[dict[str, Any]]:
                              'candidate_id': action['candidate_id'], 'priority': None, 'selected': True})
             if rows:
                 result.append({'iteration': completed + 1, 'action_index': data.get('action_index'),
+                               'stage_index': event.get('stage_index'),
                                'action_id': data.get('action_id'), 'reason': action.get('reason', ''),
                                'rows': rows, 'omitted': omitted})
     return result
 
 
+def graph_display(payload: dict[str, Any]) -> dict[str, Any]:
+    """Annotate presentation without changing stored graph identities or relations."""
+    methods = payload.get('method_graph', {})
+    stages = {row.get('session_id'): row.get('index') for row in payload.get('research_stages', [])}
+    action_stages = {event.get('payload', {}).get('action_id'): event.get('stage_index')
+                     for event in payload.get('events', []) if event.get('stage_index')}
+
+    def annotate(node, memory=False):
+        node = dict(node)
+        stage = re.fullmatch(r'review-(\d+)', (node.get('evaluation_context') or {}).get('stage_id', ''))
+        index = int(stage[1]) if stage else stages.get(node.get('session_id')) or action_stages.get(node.get('action_id'))
+        if node.get('node_type') == 'proposal':
+            kind = '候选设想'
+        elif node.get('result_kind') == 'research_revision':
+            kind = '研究规则修订'
+        elif node.get('relation') == 'forward_evaluation':
+            kind = '前向反馈'
+        elif node.get('measurement_source_variant_id'):
+            kind = '原码复测'
+        elif node.get('result_kind') == 'probe':
+            kind = '短试 / 比较'
+        else:
+            kind = '验证结果' if memory else '已执行版本'
+        context = node.get('evaluation_context') or {}
+        node.update(display_kind=kind, display_stage=index,
+                    display_round=(f'检查点 {index} · ' if index else '')
+                    + (f'第 {node["iteration"]} 轮' if node.get('iteration') is not None else kind),
+                    display_period=' 至 '.join(context.get(key, '') for key in
+                                               ('evaluation_start', 'evaluation_end')).strip(' 至'))
+        if node.get('relation') == 'forward_evaluation':
+            node['display_round'] = '反馈截至 ' + context.get('evaluation_end', context.get('available_at', '未知'))
+        return node
+
+    method_nodes = [annotate(node) for node in methods.get('nodes', [])]
+    lookup = {str(node.get('id', node.get('variant_id'))): node for node in method_nodes}
+    for edge in methods.get('edges', []):
+        if edge.get('relation') == 'executed_as' or edge.get('edge_type') == 'execution':
+            proposal, outcome = lookup.get(str(edge.get('source'))), lookup.get(str(edge.get('target')))
+            if proposal and outcome and proposal.get('display_stage') is None:
+                proposal['display_stage'] = outcome.get('display_stage')
+                proposal['display_round'] = outcome['display_round']
+    memory = payload.get('memory_graph', {})
+    deployment = (payload.get('stream_progress') or {}).get('deployment') or {}
+    recipe = deployment.get('recipe_variant_id')
+    selected = lookup.get(str(recipe), {})
+    return {**payload, 'method_graph': {**methods, 'nodes': method_nodes},
+            'memory_graph': {**memory, 'nodes': [annotate(node, True) for node in memory.get('nodes', [])]},
+            'deployment_summary': {**deployment, 'title': selected.get('title', ''),
+                                   'role': '实际用于逐日预测' if recipe else '尚未部署'}}
+
+
+def research_metric_series(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """Keep remeasurements visible and identify the conditions of each score."""
+    nodes = payload.get('method_graph', {}).get('nodes', [])
+    lookup = {str(node.get('id', node.get('variant_id'))): node for node in nodes}
+    rows: dict[str, dict[str, Any]] = {}
+
+    def add(node, metric, iteration, stage, identifier, decision):
+        if not isinstance(metric, (int, float)) or not math.isfinite(metric):
+            return
+        context = node.get('evaluation_context') or {}
+        rows[identifier] = {
+            'iteration': iteration, 'stage_index': stage, 'metric': metric,
+            'variant_id': identifier, 'decision': decision,
+            'measurement_kind': '原码复测' if node.get('measurement_source_variant_id') else '新实验',
+            'evaluation_context': context,
+            'comparison_key': json.dumps([stage, context], sort_keys=True, ensure_ascii=False),
+        }
+
+    for index, event in enumerate(payload.get('events', [])):
+        data = event.get('payload', {})
+        if event.get('kind') != 'iteration_finished' or data.get('completed_research') is False:
+            continue
+        identifier = str(data.get('variant_id') or f'event-{index}')
+        node = lookup.get(identifier, {})
+        add(node, data.get('metric'), data.get('iteration'),
+            event.get('stage_index', node.get('display_stage')), identifier, data.get('decision', ''))
+    # Remeasurement is an autonomous research action, not iteration_finished.
+    # Its evidence must still be shown alongside experiments in the same window.
+    for node in nodes:
+        if node.get('measurement_source_variant_id') and node.get('status') != 'failed':
+            identifier = str(node.get('id', node.get('variant_id')))
+            add(node, node.get('metric'), node.get('iteration'), node.get('display_stage'),
+                identifier, node.get('status', ''))
+    return sorted(rows.values(), key=lambda row: (row.get('stage_index') or 0, row.get('iteration') or 0))
+
+
 def write_dashboard(target: str | Path, payload: dict[str, Any]) -> Path:
     target_path = Path(target)
     target_path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {**payload, 'decision_candidates': decision_candidates(payload)}
+    payload = {**graph_display(payload), 'decision_candidates': decision_candidates(payload),
+               'score_summary': score_summary(payload)}
+    payload['research_metric_series'] = research_metric_series(payload)
+    score_html = ''.join(
+        '<div class="card"><div>' + escape(card['label']) + '</div><strong class="score-headline">'
+        + f"{card['value']:.6f}" + '</strong><div class="chart-note">' + escape(card['detail']) + '</div></div>'
+        for card in payload['score_summary'])
+    if not score_html:
+        score_html = '<div class="card">当前最佳分数：等待首次有效评测</div>'
     data = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
     project_id = escape(str(payload.get("project", {}).get("project_id", "local")))
     release = __version__
-    brand = escape(f"GraphEvolve v{release}")
-    document_title = escape(f"GraphEvolve v{release} · {project_id}")
+    run_version = re.search(r"(?:^|-)v(0\.\d+)(?:-|$)", project_id)
+    run_label = f"实验 v{run_version.group(1)} · 程序 v{release}" if run_version else f"程序 v{release}"
+    brand = escape(f"GraphEvolve v{release} · {run_label}")
+    document_title = escape(f"GraphEvolve · {run_label} · {project_id}")
     session_status = str(payload.get('session', {}).get('status', 'unknown'))
+    if payload.get('stream_progress'):
+        session_status = 'active' if payload['stream_progress']['status'] == 'running' else payload['stream_progress']['status']
     status_label = {'completed': '已结束', 'interrupted': '已中断', 'active': '运行中',
                     'paused': '已暂停'}.get(session_status, '状态未知')
     target_path.write_text(
@@ -72,6 +214,7 @@ def write_dashboard(target: str | Path, payload: dict[str, Any]) -> Path:
         .replace("__DOCUMENT_TITLE__", document_title)
         .replace("__RUN_LABEL__", escape(status_label))
         .replace("__RUN_STATE__", escape(session_status, quote=True))
+        .replace("__SCORE_SUMMARY__", score_html)
         .replace("__DATA__", data),
         encoding="utf-8",
     )
@@ -102,6 +245,12 @@ button { cursor:pointer; }
 .run-state[data-state="interrupted"] { color:var(--bad); background:#fff0f2; }
 .run-state[data-state="active"] { color:var(--accent); background:#eef3ff; }
 #runDetail { color:var(--muted); padding:0 24px 10px; }
+#scoreSummary { margin:0 24px 10px; }
+#deploymentSummary { margin:0 24px 12px; padding:12px 16px; background:#fff; border:1px solid var(--line); border-left:4px solid #b7791f; border-radius:6px; }
+#deploymentSummary strong { display:block; overflow-wrap:anywhere; font-size:15px; }
+#deploymentSummary .chart-note { margin:4px 0; }
+.deployment-ring { fill:none; stroke:#b7791f; stroke-width:3px; pointer-events:none; }
+.score-headline { display:block; font-size:28px; color:var(--accent); font-variant-numeric:tabular-nums; }
 #canvas { width:100%; height:min(76vh,820px); min-height:650px; background:#fff; border-radius:6px; border:1px solid #d9dee7; touch-action:none; cursor:grab; }
 #canvas:active { cursor:grabbing; }
 .zoom-controls { display:inline-flex; gap:4px; margin-left:auto; }
@@ -174,6 +323,8 @@ svg text { font-family:inherit; }
 </head>
 <body>
 <header><h1>__BRAND__</h1><span class="project-name">__PROJECT__</span><strong id="runState" class="run-state" data-state="__RUN_STATE__" role="status">__RUN_LABEL__</strong><label>轮次 <select id="iteration"></select></label><button id="methodBtn">方法图</button><button id="memoryBtn">经验图</button><button id="allBtn">全部</button><span id="status"></span></header>
+<section id="scoreSummary" class="cards" aria-label="当前分数总览">__SCORE_SUMMARY__</section>
+<section id="deploymentSummary" aria-label="当前实际部署方案"></section>
 <div id="runDetail"></div>
 <div class="layout"><main class="panel"><div class="toolbar"><span id="viewName">方法图</span><span>左键点击选择；按住左键拖动节点；空白处拖动画布；滚轮缩放。</span><span id="relationHint"></span><span class="zoom-controls"><button id="zoomOut" title="缩小">−</button><button id="zoomIn" title="放大">＋</button><button id="resetView">重置视图</button></span></div><svg id="canvas" viewBox="0 0 1200 700" preserveAspectRatio="xMidYMid meet"></svg><section id="scoreChart" class="chart-panel"></section><section id="actionPanel" class="chart-panel"></section><section id="candidatePanel" class="chart-panel"></section><div id="summary" class="cards"></div></main><aside class="panel"><h2>节点或边详情</h2><div id="details">选择一个节点或有向边</div></aside></div>
 <script>
@@ -181,39 +332,114 @@ const DATA = __DATA__;
 const $ = id => document.getElementById(id);
 let latestSession = DATA.session || {};
 let latestBudget = DATA.budget || {};
+let latestStream = DATA.stream_progress || null;
+const projectBase = location.pathname.includes('/sessions/') ? '../../' : './';
+const historyNotice = document.createElement('div');
+if(latestStream && DATA.event_scope==='session'){
+  const link=document.createElement('a');link.href=projectBase+'dashboard.html';
+  link.textContent='当前图仅展示此历史检查点；点击查看全部检查点和当前部署的实时看板';
+  historyNotice.appendChild(link);historyNotice.style.padding='10px 24px';
+  document.querySelector('header').after(historyNotice);
+}
+function deployedId(){return String(latestStream?.deployment?.recipe_variant_id || '');}
+function renderDeployment(){
+  const box=$('deploymentSummary');box.replaceChildren();
+  const deployment=latestStream?.deployment || {}, id=deployedId();
+  const node=(DATA.method_graph?.nodes||[]).find(n=>nodeIds(n).includes(id));
+  const heading=document.createElement('div');heading.textContent='当前实际部署 · 用于逐日预测';box.appendChild(heading);
+  const saved=DATA.deployment_summary?.recipe_variant_id===id?DATA.deployment_summary?.title:'';
+  const name=document.createElement('strong');name.textContent=id?(node?.title || saved || id):'尚未部署，正在研究首个有效方案';box.appendChild(name);
+  if(id){
+    const detail=document.createElement('div');detail.className='chart-note';
+    detail.textContent=`版本 ${id.slice(0,8)} · 模型训练截止 ${deployment.fitted_through || '未知'} · 拟合实例 ${(deployment.deployment_id||'').slice(0,8)}。节点中的 adopted 表示曾被采用；当前部署以此处为准。`;
+    box.appendChild(detail);
+    const button=document.createElement('button');button.textContent='在方法图定位当前方案';button.onclick=focusDeployment;box.appendChild(button);
+  }
+  document.querySelectorAll('.deployment-ring').forEach(r=>r.style.display=r.dataset.recipe===id?'':'none');
+}
+function focusDeployment(){
+  const node=(method.nodes||[]).find(n=>nodeIds(n).includes(deployedId()));
+  if(!node)return;
+  view='method';round='all';$('iteration').value='all';showDetails(node);
+  const p=activePositions?.get(nodeId(node));
+  if(p && activeTransform){activeTransform.x=VIEW_WIDTH/2-p.x*activeTransform.scale;activeTransform.y=VIEW_HEIGHT/2-p.y*activeTransform.scale;applyTransform();}
+}
+function renderScoreSummary(){
+  const cards=(DATA.score_summary||[]).map(card=>({...card})), aggregate=latestStream?.aggregate;
+  if(aggregate){
+    for(const [key,field,label,detail] of [
+      ['stream_rank_ic','rank_ic','全时间流 RankIC',`已结算 ${aggregate.scored_dates||0} 个预测日`],
+      ['stream_rank_icir','rank_icir','全时间流 RankICIR','逐日 RankIC 均值 / 样本标准差（未年化）']]){
+      if(aggregate[field]==null)continue;
+      const value=cards.find(card=>card.key===key);
+      if(value)Object.assign(value,{value:aggregate[field],detail});
+      else cards.unshift({key,label,value:aggregate[field],detail});
+    }
+  }
+  if(!cards.length)return;
+  const box=$('scoreSummary');box.replaceChildren();
+  for(const card of cards){const row=document.createElement('div');row.className='card';
+    const label=document.createElement('div');label.textContent=card.label;
+    const value=document.createElement('strong');value.className='score-headline';value.textContent=Number(card.value).toFixed(6);
+    const detail=document.createElement('div');detail.className='chart-note';detail.textContent=card.detail;
+    row.append(label,value,detail);box.appendChild(row);
+  }
+}
 function renderRunStatus(apiState=null, live=false){
-  const s=latestSession, state=s.status || 'unknown';
+  renderScoreSummary();
+  renderDeployment();
+  const s=latestSession, state=latestStream ? (latestStream.status==='running'?'active':latestStream.status) : (s.status || 'unknown');
   const labels={completed:'已结束',interrupted:'已中断',active:'运行中',paused:'已暂停'};
   let title=labels[state] || '状态未知';
+  if(latestStream && state==='active')title=s.status==='active'?'研究中':'逐日预测 / 等待反馈';
   if(state==='active' && apiState?.state==='waiting_for_service')title='等待 API 恢复';
   if(state==='active' && apiState?.state==='waiting_for_balance')title='等待 API 余额恢复';
   $('runState').textContent=title; $('runState').dataset.state=state;
   const events=DATA.events || [];
   const stop=[...events].reverse().find(e=>['budget_stop','research_stop'].includes(e.kind));
   const budget=latestBudget, tokens=budget.tokens || {};
-  const spent=Number(budget.local_seconds || 0)+Number(tokens.equivalent_seconds || 0);
+  const independent=budget.token_equivalent_used_for_stopping===false;
+  const spent=Number(budget.local_seconds || 0)+(independent?0:Number(tokens.equivalent_seconds || 0));
+  const researchSpent=budget.budget_scope==='research_local_activity'
+    ? Number(budget.research_local_seconds || 0) : spent;
   const reasons={budget_exhausted:'研究预算已用完',researcher_stop:'Agent 决定结束',
     iteration_limit:'达到轮次上限',finalization_reserve:'预算进入收尾阶段',
     experiment_does_not_fit:'剩余预算不足以执行下一项实验'};
   let reason=reasons[budget.stop_reason] || budget.stop_reason || '';
+  if(latestStream && state==='active' && budget.research_budget_exhausted){
+    title='研究额度不足 · 继续逐日预测';
+    $('runState').textContent=title;
+    reason='保留已拟合模型完成剩余时间流；当前未进行新的研究调用';
+  }
   if(state==='completed' && !reason){
-    if((budget.limit_seconds && spent>=budget.limit_seconds) || stop?.kind==='budget_stop')reason='研究预算已用完';
+    if(budget.research_budget_exhausted || (budget.limit_seconds && researchSpent>=budget.limit_seconds) || stop?.kind==='budget_stop')reason='研究预算已用完';
     else reason=stop?.payload?.reason || '研究流程已结束';
   }
   const stamp=state==='completed' || state==='interrupted' ? '结束记录时间' : '最近记录时间';
   const when=s.updated_at ? new Date(s.updated_at).toLocaleString() : '未知';
-  $('runDetail').textContent=[reason,`${stamp} ${when}`,live?'已同步会话状态':'页面导出时的状态'].filter(Boolean).join(' · ');
-  $('status').textContent=`当前版本 ${DATA.project?.incumbent_variant_id || 'baseline'}`;
+  const streamInfo=latestStream ? `市场日期 ${latestStream.market_date} · 已预测 ${latestStream.predicted_dates} 日 · 已结算 ${latestStream.scored_dates} 日 · 下次审视 ${latestStream.next_review_date || '反馈触发 / 无预约'}` : '';
+  $('runDetail').textContent=[streamInfo,reason,`${stamp} ${when}`,live?'已同步会话状态':'页面导出时的状态'].filter(Boolean).join(' · ');
+  const deployedNode=(DATA.method_graph?.nodes||[]).find(n=>nodeIds(n).includes(deployedId()));
+  const deployedTitle=deployedNode?.title || DATA.deployment_summary?.title || deployedId().slice(0,8);
+  $('status').textContent=deployedId()?`当前采用：${deployedTitle}`:'尚未采用方案';
 }
 async function syncRunStatus(){
   if(!/^https?:$/.test(location.protocol))return;
   try{
-    const response=await fetch('session.json',{cache:'no-store'});
+    if(latestStream){
+      const progressPath=location.pathname.includes('/sessions/')?'../../stream_progress.json':'stream_progress.json';
+      const progress=await fetch(progressPath,{cache:'no-store'});
+      if(progress.ok)latestStream=await progress.json();
+      renderRunStatus();
+    }
+    const sessionPath=DATA.event_scope==='project'
+      ? projectBase+'sessions/'+encodeURIComponent(DATA.session.session_id)+'/session.json' : 'session.json';
+    const response=await fetch(sessionPath,{cache:'no-store'});
     if(!response.ok)return;
     const session=await response.json();
     if(session.session_id!==DATA.session?.session_id)return;
     latestSession=session;
-    const [budget,api]=await Promise.all(['../../budget.json','../../api_status.json'].map(async path=>{
+    const [budget,api]=await Promise.all([projectBase+'budget.json',projectBase+'api_status.json'].map(async path=>{
       try{const r=await fetch(path,{cache:'no-store'});return r.ok?await r.json():null;}catch(_){return null;}
     }));
     if(budget)latestBudget=budget;
@@ -232,7 +458,7 @@ let selectedNodeId = null, selectedEdgeKey = null;
 const positionStoragePrefix = `graphevolve-pos-v2|${String(DATA.project?.project_id || '')}|${String(DATA.session?.session_id || '')}`;
 const method = DATA.method_graph || {nodes:[], edges:[]};
 const memory = DATA.memory_graph || {nodes:[], edges:[]};
-function label(n){ return String(n.title || n.conclusion || n.method_family || n.card_id || n.variant_id || n.node_id || '').slice(0,25); }
+function label(n){ const text=String(n.title || n.conclusion || n.method_family || n.card_id || n.variant_id || n.node_id || '');return text.length>18?text.slice(0,18)+'…':text; }
 function nodeIds(n){ return [n.card_id,n.id,n.node_id,n.variant_id].filter(x=>x!=null).map(String); }
 function nodeId(n){ return nodeIds(n)[0]; }
 function groupKey(n){ return String(n.method_family || n.method?.family || n.mutation_class || n.relation || 'other'); }
@@ -300,18 +526,26 @@ function renderActionPanel(){
   const events=DATA.events || [];
   const actions=events.filter(e=>e.kind==='research_action_started');
   if(!actions.length){box.hidden=true;return;} box.hidden=false;
-  const heading=document.createElement('h3');heading.textContent='研究动作';box.appendChild(heading);
-  const names={query:'查询',probe:'短试',experiment:'完整评测',adjust:'调整策略',stop:'结束'};
+  const heading=document.createElement('h3');heading.textContent=DATA.event_scope==='project'?'全部检查点的研究动作':'当前检查点的研究动作';box.appendChild(heading);
+  const names={query:'查询',probe:'短试',experiment:'完整评测',evaluate:'冻结版本评测',compare:'版本比较',adjust:'调整策略',stop:'结束本检查点'};
   const done=new Map(events.filter(e=>e.kind==='research_action_finished').map(e=>[e.payload.action_id,e.payload]));
   const counts={};for(const e of actions)counts[e.payload.action]=(counts[e.payload.action]||0)+1;
   const summary=document.createElement('p');summary.className='chart-note';
   summary.textContent=Object.entries(counts).map(([key,value])=>`${names[key]||key} ${value}`).join(' · ');box.appendChild(summary);
-  for(const event of actions.slice(-20)){
+  const selector=document.createElement('select');selector.setAttribute('aria-label','研究检查点');
+  selector.add(new Option(`全部检查点（${actions.length} 个动作）`,'all'));
+  for(const stage of DATA.research_stages||[]){const date=stage.evaluation_context?.available_at||'';selector.add(new Option(`检查点 ${stage.index} · ${date}`,String(stage.index)));}
+  box.appendChild(selector);const list=document.createElement('div');box.appendChild(list);
+  function showActions(){list.replaceChildren();
+  const shown=selector.value==='all'?actions:actions.filter(event=>String(event.stage_index)===selector.value);
+  for(const event of shown){
     const p=event.payload, result=done.get(p.action_id), row=document.createElement('div');row.className='event';
-    const button=document.createElement('button');button.textContent=`动作 ${p.action_index||'?'} · ${names[p.action]||p.action} · ${result ? (result.status==='error'?'需调整':'已完成'):'执行中'}`;
+    const stage=event.stage_index?`检查点 ${event.stage_index} · `:'';
+    const button=document.createElement('button');button.textContent=`${stage}动作 ${p.action_index||'?'} · ${names[p.action]||p.action} · ${result ? (result.status==='error'?'需调整':'已完成'):'执行中'}`;
     button.onclick=()=>renderDetails('研究动作',names[p.action]||p.action,{...p,...result});row.appendChild(button);
-    const detail=document.createElement('div');detail.textContent=p.reason||'';row.appendChild(detail);box.appendChild(row);
-  }
+    const detail=document.createElement('div');detail.textContent=p.reason||'';row.appendChild(detail);list.appendChild(row);
+  }}
+  selector.onchange=showActions;showActions();
 }
 function restorePositions(key, positions){
   try{
@@ -372,14 +606,16 @@ function visibleGraph(){
   return {nodes, edges};
 }
 function metricSeries(){
+  if(DATA.research_metric_series)return DATA.research_metric_series;
   const byRound=new Map();
   (DATA.events||[]).forEach(event=>{
     if(event.kind!=='iteration_finished')return;
     const payload=event.payload||{}, iteration=Number(payload.iteration), metric=Number(payload.metric);
     if(payload.metric==null || payload.metric==='' || !Number.isFinite(iteration) || !Number.isFinite(metric) || payload.completed_research===false)return;
-    byRound.set(iteration,{iteration,metric,decision:payload.decision||'',variant_id:payload.variant_id||''});
+    const key=`${event.stage_index||''}:${iteration}`;
+    byRound.set(key,{iteration,stage_index:event.stage_index,metric,decision:payload.decision||'',variant_id:payload.variant_id||''});
   });
-  return [...byRound.values()].sort((a,b)=>a.iteration-b.iteration);
+  return [...byRound.values()].sort((a,b)=>(a.stage_index||0)-(b.stage_index||0)||a.iteration-b.iteration);
 }
 function prioritySeries(){
   const items=(DATA.artifacts||[]).filter(item=>item.kind==='candidate_priorities' && item.payload?.ranked);
@@ -401,7 +637,7 @@ function formatMetric(value){
 function renderScoreChart(){
   const box=$('scoreChart'); box.replaceChildren();
   const series=metricSeries();
-  const heading=document.createElement('h3'); heading.textContent='每轮主指标变化'; box.appendChild(heading);
+  const heading=document.createElement('h3'); heading.textContent=latestStream?'研究评测结果 · 按窗口分段':'每轮主指标变化'; box.appendChild(heading);
   if(!series.length){
     const empty=document.createElement('div'); empty.className='chart-note'; empty.textContent='暂无已完成研究轮次的独立评测指标'; box.appendChild(empty); return;
   }
@@ -420,17 +656,33 @@ function renderScoreChart(){
     const y=top+plotHeight*(high-item.metric)/(high-low);
     return {item,x,y};
   });
-  svg.appendChild(svgNode('polyline',{points:points.map(point=>`${point.x},${point.y}`).join(' '),class:'score-line'}));
+  const windows=new Map();
+  points.forEach(point=>{const key=point.item.comparison_key||'';if(!windows.has(key))windows.set(key,[]);windows.get(key).push(point);});
+  windows.forEach(group=>{if(group.length>1)svg.appendChild(svgNode('polyline',{
+    points:group.map(point=>`${point.x},${point.y}`).join(' '),class:'score-line'}));});
   points.forEach(({item,x,y})=>{
+    const context=item.evaluation_context||{}, period=context.evaluation_start?`${context.evaluation_start} 至 ${context.evaluation_end}`:'原记录未提供评测窗口';
     const dot=svgNode('circle',{cx:x,cy:y,r:4,class:`score-dot${round===String(item.iteration)?' selected':''}`});
-    const title=svgNode('title'); title.textContent=`第${item.iteration}轮 · ${formatMetric(item.metric)} · ${item.decision||'完成'}`; dot.appendChild(title); svg.appendChild(dot);
+    if(item.measurement_kind==='原码复测')dot.style.fill='#b7791f';
+    const title=svgNode('title'); title.textContent=`${item.stage_index?'检查点'+item.stage_index+' · ':''}第${item.iteration}轮 · ${item.measurement_kind||'实验'} · ${formatMetric(item.metric)} · ${item.decision||'完成'}\n评测：${period}\n训练截止：${context.train_end||'未知'}\n版本：${item.variant_id||'未知'}`; dot.appendChild(title); svg.appendChild(dot);
+    dot.style.cursor='pointer';dot.onclick=()=>{const node=method.nodes.find(n=>nodeIds(n).includes(item.variant_id));if(node)showDetails(node);};
     const value=svgNode('text',{x,y:y-10,class:'score-value'}); value.textContent=formatMetric(item.metric); svg.appendChild(value);
-    const label=svgNode('text',{x,y:height-19,class:'score-label'}); label.textContent=`第${item.iteration}轮`; svg.appendChild(label);
+    const label=svgNode('text',{x,y:height-22,class:'score-label'});label.textContent=item.stage_index?'检查点'+item.stage_index:'研究';svg.appendChild(label);
+    const step=svgNode('text',{x,y:height-7,class:'score-label'});step.textContent=item.measurement_kind==='原码复测'?'复测 '+item.variant_id.slice(0,4):'第'+item.iteration+'轮';svg.appendChild(step);
   });
   box.appendChild(svg);
   const note=document.createElement('div'); note.className='chart-note';
-  note.textContent=`${series.length} 个已完成研究轮次 · 最新 ${formatMetric(series.at(-1).metric)} · 最小 ${formatMetric(minValue)} · 最大 ${formatMetric(maxValue)}；折线按研究轮次连接，具体指标方向由任务合同决定`;
+  const retests=series.filter(item=>item.measurement_kind==='原码复测').length;
+  note.textContent=`${series.length} 次有效评测（含 ${retests} 次原码复测），${windows.size} 组评测条件。只连接同检查点、同评测条件的结果；跨窗口不连线。金色实心点表示原码复测。悬停查看窗口，点击查看版本详情。`;
   box.appendChild(note);
+  if(latestStream){
+    const details=document.createElement('details'), summary=document.createElement('summary');summary.textContent='查看各检查点的训练与评测窗口';details.appendChild(summary);
+    windows.forEach(group=>{const item=group[0].item, c=item.evaluation_context||{};
+      const line=document.createElement('div');line.className='chart-note';
+      line.textContent=`检查点 ${item.stage_index||'?'}：训练截止 ${c.train_end||'未知'}，评测 ${c.evaluation_start||'?'} 至 ${c.evaluation_end||'?'} · ${group.length} 次评测`;
+      details.appendChild(line);
+    });box.appendChild(details);
+  }
 }
 function renderCandidatePanel(){
   const box=$('candidatePanel'); box.replaceChildren();
@@ -474,7 +726,7 @@ function renderDecisionCandidates(box,decisions){
   if(!selected){const empty=document.createElement('p');empty.textContent='该轮暂无研究决策候选记录';box.appendChild(empty);return;}
   const rows=selected.rows, oldCount=rows.filter(r=>r.source==='历史候选').length, newCount=rows.filter(r=>r.source==='本次新增').length;
   const summary=document.createElement('p');summary.className='chart-note';
-  summary.textContent=`第${selected.iteration}轮 · 动作${selected.action_index} · 收到历史候选 ${oldCount} 个，本次新增 ${newCount} 个，选择执行 ${rows.filter(r=>r.selected).length} 个。${selected.omitted?`另有 ${selected.omitted} 个摘要因上下文容量省略。`:''}列表按来源展示；历史优先级是系统建议，LLM 未返回完整排序。`;
+  summary.textContent=`${selected.stage_index?'检查点'+selected.stage_index+' · ':''}第${selected.iteration}轮 · 动作${selected.action_index} · 收到历史候选 ${oldCount} 个，本次新增 ${newCount} 个，选择执行 ${rows.filter(r=>r.selected).length} 个。${selected.omitted?`另有 ${selected.omitted} 个摘要因上下文容量省略。`:''}列表按来源展示；历史优先级是系统建议，LLM 未返回完整排序。`;
   box.appendChild(summary);
   const table=document.createElement('table');table.className='candidate-table';
   const head=document.createElement('thead');head.innerHTML='<tr><th>来源</th><th>候选方法</th><th>关系</th><th>历史建议优先级</th><th>本次选择</th></tr>';table.appendChild(head);
@@ -610,8 +862,8 @@ function draw(){
   const g = visibleGraph(), nodes=g.nodes, edges=g.edges;
   $('viewName').textContent = view === 'memory' ? '经验图' : '方法图';
   $('relationHint').textContent = view === 'memory'
-    ? '经验图：箭头为前序证据 → 后续实验；follows=父版本，informed by=决策依据，same family/shared factor=相关证据；颜色按当前轮相似度投影'
-    : '方法图：箭头只表示方法关系；轮次和修改逻辑在节点详情中查看；颜色按当前轮相似度投影';
+    ? '经验图：标签区分检查点内轮次、验证结果和前向反馈；起点只表示没有前序经验。颜色表示方法相似度。'
+    : '方法图：候选设想 → 已执行版本不是两次实验；描边突出显示当前采用的方案。颜色表示方法相似度。';
   const graphKey=view+'|'+round;
   let positions=positionStore.get(graphKey);
   if(!positions){ positions=restorePositions(graphKey,layout(nodes, edges)); positionStore.set(graphKey,positions); }
@@ -653,13 +905,18 @@ function draw(){
     group.onpointerdown=e=>startDrag(e,n);
     group.onclick=e=>{e.stopPropagation();if(!suppressNextClick)showDetails(n);};
     group.appendChild(c);
+    if(view==='method' && n.node_type==='outcome'){
+      const ring=svgNode('circle',{cx:p.x,cy:p.y,r:40,class:'deployment-ring','data-recipe':nodeId(n)});
+      ring.style.display=nodeId(n)===deployedId()?'':'none';group.appendChild(ring);
+    }
     const title=document.createElementNS('http://www.w3.org/2000/svg','title');
-    title.textContent=`${n.iteration==null?'':`第${n.iteration}轮 · `}${String(n.title||n.conclusion||n.method_family||'')}`;
+    title.textContent=`${n.display_round||''} · ${n.display_kind||''} · ${String(n.title||n.conclusion||n.method_family||'')}`;
     group.appendChild(title);
     const t=document.createElementNS('http://www.w3.org/2000/svg','text');t.setAttribute('x',p.x);t.setAttribute('y',p.y+4);t.setAttribute('class','node-text');t.textContent=label(n);group.appendChild(t);layer.appendChild(group);
-    if(n.iteration!=null){
-      const r=document.createElementNS('http://www.w3.org/2000/svg','text');r.setAttribute('x',p.x);r.setAttribute('y',p.y+20);r.setAttribute('class','node-round');r.textContent=n.result_kind==='probe'?'短试':`${n.origin?'起点 · ':''}第${n.iteration}轮`;group.appendChild(r);
-    }
+    const r=svgNode('text',{x:p.x,y:p.y+20,class:'node-round'});
+    const shortId=nodeId(n).startsWith('proposal-')?nodeId(n).slice(-6):nodeId(n).slice(0,6);
+    r.textContent=view==='memory'?(n.display_round||''):`${n.display_kind||''} · ${shortId}`;group.appendChild(r);
+    if(view==='memory'){const kind=svgNode('text',{x:p.x,y:p.y+33,class:'node-round'});kind.textContent=n.display_kind||'';group.appendChild(kind);}
   });
   applyTransform();
   const events=(DATA.events||[]).filter(e=>['iteration_finished','technical_attempt','research_stop'].includes(e.kind));
@@ -672,6 +929,9 @@ function draw(){
   renderCandidatePanel();
 }
 const FIELD_LABELS={
+  display_kind:'节点含义', display_round:'所属检查点与轮次 / 反馈时间', display_period:'评价区间',
+  is_current_deployment:'是否当前部署代码', evaluation_context:'本次测量条件',
+  measurement_source_variant_id:'复测所用原代码版本', origin:'是否没有前序经验边',
   result_kind:'结果类型', action_id:'研究动作 ID', action_index:'动作序号', action:'动作', policy_version:'策略版本',
   result_id:'结果工件', resource_seconds:'复合预算消耗秒',
   id:'节点 ID', title:'标题', node_type:'节点类型', iteration:'研究轮次',
@@ -727,6 +987,9 @@ function showDetails(n, redraw=true){
   selectedNodeId=nodeId(n); selectedEdgeKey=null;
   renderDetails('节点', String(n.title || n.conclusion || n.method_family || label(n)), {
     id:nodeId(n), title:n.title, node_type:n.node_type, origin:n.origin, origin_reason:n.origin_reason, iteration:n.iteration,
+    display_kind:n.display_kind, display_round:n.display_round, display_period:n.display_period,
+    is_current_deployment:nodeIds(n).includes(deployedId()) && !!deployedId(),
+    evaluation_context:n.evaluation_context, measurement_source_variant_id:n.measurement_source_variant_id,
     result_kind:n.result_kind, action_id:n.action_id, policy_version:n.policy_version,
     parent_variant_id:n.parent_variant_id, evidence_parent_ids:n.evidence_parent_ids,
     method_family:n.method_family || n.method?.family, relation:n.relation,

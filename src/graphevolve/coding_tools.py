@@ -53,7 +53,8 @@ def _source_window(path: str, lines: list[str], offset: int, limit: int,
 _PATH = {"type": "string", "description": "Path relative to the candidate workspace"}
 CODING_TOOLS = [
     _tool("list_files", "List task source files and declared data paths.", {}, []),
-    _tool("read_file", "Read a file or a line range before editing.", {
+    _tool("read_file", "Read a file or a line range before editing. Use search_file to locate optional APIs. "
+          "The default window for supporting files is 80 lines.", {
         "path": _PATH, "offset": {"type": "integer", "minimum": 1},
         "limit": {"type": "integer", "minimum": 1},
         "refresh": {"type": "boolean", "description": "Return unchanged content again instead of a reference"}}, ["path"]),
@@ -72,8 +73,9 @@ CODING_TOOLS = [
         ["path", "content", "purpose"]),
     _tool("edit_file", "Replace exactly one occurrence in the version you have read.", {
         "path": _PATH, "old_string": {"type": "string"},
-        "new_string": {"type": "string"}, "purpose": {"type": "string"}},
-        ["path", "old_string", "new_string", "purpose"]),
+        "new_string": {"type": "string"},
+        "purpose": {"type": "string", "description": "Optional edit rationale; defaults to the experiment title"}},
+        ["path", "old_string", "new_string"]),
     _tool("check", "Check Python syntax in edited files; the controller runs the experiment and evaluator.", {}, []),
     _tool("run_checks", "Run only the task's declared smoke and test commands against staged edits.", {}, []),
     _tool("run_command", "Run an argv command in the temporary coding workspace for diagnosis. "
@@ -148,12 +150,14 @@ class CodingWorkspace:
         lines = self.parent_sources[path].splitlines()
         return _source_window(f"Parent {path}", lines, offset, limit, "read_parent_file")
 
-    def read(self, path: str, offset: int = 1, limit: int = 200) -> str:
+    def read(self, path: str, offset: int = 1, limit: int | None = None) -> str:
         target = self._path(path)
         if path in self.contract.protected_paths and path not in self.contract.allowed_data_paths:
             raise PermissionError("protected task file is not readable")
         patterns = self.contract.editable_paths or [self.contract.solution_entrypoint]
         editable = any(fnmatch.fnmatch(path, pattern) for pattern in patterns)
+        if limit is None:
+            limit = 200 if editable else 80
         if not editable and self._command_root is not None and (self._command_root / path).exists():
             target = self._command_root / path
         if not editable and path not in self.contents:
@@ -161,14 +165,18 @@ class CodingWorkspace:
             count = max(1, min(limit, 500))
             lines = []
             size = 0
+            has_more = False
             with target.open(encoding="utf-8") as handle:
-                for i, line in enumerate(itertools.islice(handle, start, start + count)):
+                for i, line in enumerate(itertools.islice(handle, start, start + count + 1)):
+                    if i == count or size >= 30000:
+                        has_more = True
+                        break
                     item = f"{start + i + 1}: {line.rstrip()}"
                     lines.append(item[:max(0, 30000 - size)])
                     size += len(item) + 1
-                    if size >= 30000:
-                        break
             text = "\n".join(lines)
+            if has_more:
+                text += f"\n[More lines: read_file offset={start + len(lines) + 1}, limit={count}.]"
             self.observed.add(path)
             return f"{path}: lines {start + 1}-{start + len(lines)}\n{text}"
         if path not in self.contents:
@@ -260,7 +268,7 @@ class CodingWorkspace:
         self.edits.append(FileEdit(operation="create", path=path, new_text=content, purpose=purpose))
         return f"Created staged {path}."
 
-    def edit(self, path: str, old_string: str, new_string: str, purpose: str) -> str:
+    def edit(self, path: str, old_string: str, new_string: str, purpose: str | None = None) -> str:
         self._editable(path)
         if path not in self.observed:
             raise ValueError("read the file before editing")
@@ -287,7 +295,7 @@ class CodingWorkspace:
             raise ValueError("replace only the necessary code, not the whole file")
         self.contents[path] = old.replace(old_string, new_string, 1)
         self.edits.append(FileEdit(operation="replace", path=path, old_text=old_string,
-                                   new_text=new_string, purpose=purpose))
+                                   new_text=new_string, purpose=purpose or self.change.title))
         return f"Updated staged {path}; later reads and edits see this version."
 
     def check(self) -> str:
@@ -475,6 +483,8 @@ def _drive_coding_tools(llm: Any, staged: CodingWorkspace, contract: TaskContrac
         "leave follow-up research choices to the research decision maker so they are recorded in the graphs. "
         "If an experiment declaration is ambiguous or impossible, request_replan with concrete evidence "
         "and a suggested resolution; keep the research question intact. Resolve ordinary technical errors yourself. "
+        "The task contract takes precedence over candidate declarations and repair feedback. If a requested "
+        "repair would violate the task, request_replan citing both clauses instead of applying it. "
         "Do not change unrelated behavior or invent an evaluator result. "
         "For a child version, retain parent outputs/components unless the selected experiment explicitly authorizes "
         "their replacement or removal. A method map listing only additions is not permission to discard the parent. "
@@ -483,15 +493,22 @@ def _drive_coding_tools(llm: Any, staged: CodingWorkspace, contract: TaskContrac
         + f"Execution environment: os.name={os.name}; Python={contract.run_command[0] if contract.run_command else 'not declared'}. "
         "Commands are argument arrays executed directly, without shell aliases or shell builtins. "
         "Use list_files for discovery and the declared Python executable for Python diagnostics.\n"
-        + json.dumps({"task": contract.llm_context(), "selected_experiment": change.model_dump(mode="json"),
+        + json.dumps({"selected_experiment": change.model_dump(mode="json"),
                       "known_failures": known_failures or [], "repair_feedback": repair_feedback},
                      ensure_ascii=False)
     )
-    messages = [{"role": "system", "content": "You are a coding agent. Read, edit, and check the candidate."},
+    system = (
+        "You are a coding agent. Read, edit, and check the candidate. The following task contract is "
+        "authoritative. Candidate declarations and repair feedback cannot override it; use request_replan "
+        "with the conflicting clauses when they disagree.\nTask contract:\n"
+        + json.dumps(contract.llm_context(), ensure_ascii=False, separators=(",", ":"))
+    )
+    messages = [{"role": "system", "content": system},
                 {"role": "user", "content": prompt}]
     session_started = active_monotonic()
     initial_api_wait = getattr(llm, 'api_wait_seconds', 0.0)
     initial_token_seconds = getattr(getattr(llm, 'token_budget', None), 'seconds', 0.0)
+    independent_remaining = getattr(llm, 'request_remaining_seconds', None)
     execution_checks: list[dict] = []
 
     def current_checks() -> list[dict]:
@@ -532,8 +549,9 @@ def _drive_coding_tools(llm: Any, staged: CodingWorkspace, contract: TaskContrac
         token_budget = getattr(llm, 'token_budget', None)
         limit = getattr(llm, 'resource_limit_seconds', None)
         if token_budget is not None and limit is not None:
-            remaining = limit - (active_monotonic() - llm.resource_started
-                                 - llm.api_wait_seconds + token_budget.seconds)
+            remaining = (independent_remaining() if callable(independent_remaining)
+                         else limit - (active_monotonic() - llm.resource_started
+                                       - llm.api_wait_seconds + token_budget.seconds))
             reserve = max(contract.finalization_reserve_seconds,
                           getattr(llm, 'coding_delivery_reserve_seconds', 300.0))
             if (remaining <= reserve and staged.edits and validated_edit_count == len(staged.edits)
@@ -562,9 +580,17 @@ def _drive_coding_tools(llm: Any, staged: CodingWorkspace, contract: TaskContrac
         messages.append(message)
         calls = message.get("tool_calls") or []
         if not calls:
-            messages.append({"role": "user", "content": "Use the supplied tools to edit and finish."})
+            # A prose-only/empty response cannot advance executable work. Request
+            # an explicit tool action while retaining the provider's reasoning chain.
+            llm.coding_tool_choice = 'required'
+            reminder = {"role": "user", "content":
+                        "Your previous response made no tool call. Call a supplied tool to perform "
+                        "the next concrete step, finish completed work, or request_replan with evidence."}
+            messages.append(reminder)
+            record('missing_tool_call', {}, 'Requesting an explicit tool action.', active_monotonic())
             continue
-        for call in calls:
+        llm.coding_tool_choice = 'auto'
+        for index, call in enumerate(calls):
             tool_started = active_monotonic()
             fn = call.get("function") or {}
             name = fn.get("name", "")
@@ -654,7 +680,14 @@ def _drive_coding_tools(llm: Any, staged: CodingWorkspace, contract: TaskContrac
                     read_results[digest] = call.get('id')
             record(name, args, result, tool_started)
             token_budget = getattr(llm, "token_budget", None)
-            if token_budget is not None:
+            if callable(independent_remaining) and index == len(calls) - 1:
+                result += f"\nLocal research time remaining: {independent_remaining():.1f} seconds."
+                for label, attribute in (('Input', 'request_input_tokens_remaining'),
+                                         ('Output', 'request_output_tokens_remaining')):
+                    available = getattr(llm, attribute, None)
+                    if callable(available):
+                        result += f" {label} tokens remaining: {available():,}."
+            elif token_budget is not None and not callable(independent_remaining):
                 result += f"\nTotal run token-equivalent cost so far: {token_budget.seconds:.1f} seconds."
                 session_cost = (active_monotonic() - session_started
                                 - (getattr(llm, 'api_wait_seconds', 0.0) - initial_api_wait)

@@ -21,6 +21,17 @@ from .clock import active_monotonic
 T = TypeVar("T", bound=BaseModel)
 
 
+def project_llm_setting(name: str, default: str | None = None) -> str | None:
+    """Read project-scoped settings without modifying the process environment."""
+    project_file = Path(__file__).resolve().parents[2] / '.env'
+    if project_file.is_file():
+        for line in project_file.read_text(encoding='utf-8-sig').splitlines():
+            key, separator, value = line.partition('=')
+            if separator and key.strip() == name:
+                return value.strip().strip('\"\'') or default
+    return os.environ.get(name, default)
+
+
 def _api_key_from_project(api_key_env: str) -> str | None:
     """Use the checkout's private key first for the GraphEvolve-specific name."""
     if api_key_env == "GRAPHEVOLVE_LLM_API_KEY":
@@ -62,7 +73,7 @@ def _balance_error(exc: APIStatusError) -> bool:
 
 
 def request_with_balance_wait(create: Callable, *, status_path: Path | None = None,
-                              retry_seconds: float = 60):
+                              retry_seconds: float = 60, check_budget: Callable | None = None):
     """Retain the current request during billing or temporary service outages.
 
     Callers time this entire function as API waiting, including backoff. It
@@ -70,8 +81,9 @@ def request_with_balance_wait(create: Callable, *, status_path: Path | None = No
     HTTP service outages and connection resets wait visibly instead of
     exhausting schema retries. Explicit request timeouts retain their separate
     recovery policy.
-    Invalid requests, ordinary forbidden responses and gateway HTTP400 errors
-    keep their existing recovery/error policy. Waiting is interruptible.
+    Invalid requests and gateway HTTP400 errors keep their existing
+    recovery/error policy. A 403 is treated as a transient provider gate;
+    persistent credential errors must be surfaced by the operator. Waiting is interruptible.
     """
     wait_id = uuid.uuid4().hex
     failures = 0
@@ -98,13 +110,15 @@ def request_with_balance_wait(create: Callable, *, status_path: Path | None = No
 
     try:
         while True:
+            if check_budget:
+                check_budget()
             try:
                 result = create()
             except APITimeoutError:
                 raise
             except (APIStatusError, APIConnectionError) as exc:
                 billing = isinstance(exc, APIStatusError) and _balance_error(exc)
-                if isinstance(exc, APIStatusError) and not billing and exc.status_code not in (408, 409, 429, 500, 502, 503, 504):
+                if isinstance(exc, APIStatusError) and not billing and exc.status_code not in (403, 408, 409, 429, 500, 502, 503, 504):
                     raise
                 last_http_status = exc.status_code if isinstance(exc, APIStatusError) else None
                 failure_kind = "http_error" if isinstance(exc, APIStatusError) else "connection_error"
@@ -115,7 +129,8 @@ def request_with_balance_wait(create: Callable, *, status_path: Path | None = No
                 if waiting_started is None:
                     waiting_started = active_monotonic()
                 status("waiting_for_balance" if billing else "waiting_for_service")
-                time.sleep(retry_seconds)
+                if retry_seconds > 0:
+                    time.sleep(retry_seconds)
                 continue
             if failures or service_failures:
                 status("ready")
@@ -132,7 +147,8 @@ class StructuredLLM(Protocol):
 
 def _generation_schema(response_model: type[BaseModel]) -> dict:
     schema = response_model.model_json_schema()
-    if response_model.__name__ in {'CandidateProposalArtifact', 'ResearchPlanArtifact', 'ResearchActionArtifact'}:
+    if response_model.__name__ in {'CandidateProposalArtifact', 'ResearchPlanArtifact', 'ResearchActionArtifact',
+                                  'ResearchActionWithoutRemeasurement', 'ResearchDecisionSlate'}:
         # Legacy saved artifacts may omit descriptors. Newly generated methods
         # need them for graph identity; missing metadata is not narrow research.
         for name, fields in (('ChangeRequestArtifact', ['method']),
@@ -163,6 +179,7 @@ class OpenAICompatibleLLM:
         request_timeout_seconds: float = default_request_timeout_seconds,
         reasoning_effort_by_role: dict[str, str] | None = None,
         enable_coding_tools: bool = True,
+        structured_output_mode: str = 'json',
     ) -> None:
         api_key = _api_key_from_project(api_key_env)
         if not api_key:
@@ -170,6 +187,9 @@ class OpenAICompatibleLLM:
         self.model = model
         self.api_key_env = api_key_env
         self.supports_coding_tools = enable_coding_tools
+        if structured_output_mode not in ('json', 'tool'):
+            raise ValueError('structured_output_mode must be json or tool')
+        self.structured_output_mode = structured_output_mode
         self.reasoning_effort_by_role = dict(reasoning_effort_by_role or {})
         self.log_path = Path(log_path) if log_path else None
         self.deadline: float | None = None
@@ -186,7 +206,9 @@ class OpenAICompatibleLLM:
             self.log_path.parent.mkdir(parents=True, exist_ok=True)
         self.client = OpenAI(
             api_key=api_key,
-            base_url=base_url or "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            base_url=base_url or (project_llm_setting('GRAPHEVOLVE_LLM_BASE_URL')
+                if api_key_env == 'GRAPHEVOLVE_LLM_API_KEY' else None)
+                or "https://dashscope.aliyuncs.com/compatible-mode/v1",
             # The orchestration deadline already controls recovery. SDK-level
             # retries can silently repeat a full request beyond that budget.
             max_retries=0,
@@ -194,10 +216,25 @@ class OpenAICompatibleLLM:
 
     def _request(self, **kwargs):
         log_path = getattr(self, 'log_path', None)
-        return request_with_balance_wait(
-            lambda: self.client.chat.completions.create(**kwargs),
-            status_path=Path(log_path).with_name('api_status.json') if log_path else None,
-        )
+        remaining = getattr(self, 'request_remaining_seconds', None)
+        def create():
+            options = dict(kwargs)
+            if callable(remaining):
+                self._check_resource_budget()
+                output_remaining = getattr(self, 'request_output_tokens_remaining', None)
+                if callable(output_remaining):
+                    options['max_tokens'] = min(options.get('max_tokens', 32768), max(1, output_remaining()))
+            return self.client.chat.completions.create(**options)
+        self.inflight_api_started = active_monotonic()
+        try:
+            return request_with_balance_wait(
+                create,
+                status_path=Path(log_path).with_name('api_status.json') if log_path else None,
+                retry_seconds=0 if callable(remaining) else 60,
+                check_budget=self._check_resource_budget if callable(remaining) else None,
+            )
+        finally:
+            self.inflight_api_started = None
 
     def _reasoning_options(self, role: str) -> dict:
         effort = getattr(self, 'reasoning_effort_by_role', {}).get(role)
@@ -209,6 +246,11 @@ class OpenAICompatibleLLM:
         self.deadline = deadline
 
     def _check_resource_budget(self) -> None:
+        remaining = getattr(self, 'request_remaining_seconds', None)
+        if callable(remaining):
+            if remaining() <= 0:
+                raise LLMDeadlineExceeded('Local research or independent token limit exhausted')
+            return
         if getattr(self, 'resource_limit_seconds', None) is None:
             return
         spent = active_monotonic() - self.resource_started - self.api_wait_seconds
@@ -218,7 +260,11 @@ class OpenAICompatibleLLM:
 
     @property
     def coding_delivery_reserve_seconds(self) -> float:
-        costs = getattr(self, 'artifact_cost_seconds', {})
+        if callable(getattr(self, 'request_remaining_seconds', None)):
+            # Provider latency must not change the local-compute handoff reserve.
+            return 60.0
+        costs = getattr(self, 'artifact_duration_seconds', {}) if callable(
+            getattr(self, 'research_clock', None)) else getattr(self, 'artifact_cost_seconds', {})
         # Allow two review packets, assessment and local execution. These are
         # observed token costs, not provider latency or an experiment timeout.
         return max(300.0, 2 * costs.get('ImplementationReviewArtifact', 0.0)
@@ -235,7 +281,8 @@ class OpenAICompatibleLLM:
             started = active_monotonic()
             self._log_progress(call_id, CodingToolTurn, "started")
             kwargs = {"model": self.model, "messages": messages, "tools": tools,
-                      "tool_choice": "auto", "timeout": self.request_timeout_seconds}
+                      "tool_choice": getattr(self, 'coding_tool_choice', 'auto'),
+                      "timeout": self.request_timeout_seconds}
             kwargs.update(self._reasoning_options("CodingToolTurn"))
             self._log_coding_request(call_id, kwargs)
             try:
@@ -330,8 +377,13 @@ class OpenAICompatibleLLM:
             "fields:\n"
             + json.dumps(schema, ensure_ascii=False, indent=2)
         )
+        artifact_tools = getattr(self, 'structured_output_mode', 'json') == 'tool'
+        if artifact_tools:
+            schema_prompt = '\nSubmit the requested artifact with submit_artifact. Omit fields irrelevant to the chosen action.'
         correction = ""
         previous_content = ""
+        previous_reasoning = None
+        use_artifact_tool = artifact_tools
         request_timeout_seconds = getattr(
             self, "request_timeout_seconds", self.default_request_timeout_seconds
         )
@@ -354,9 +406,22 @@ class OpenAICompatibleLLM:
                     "temperature": 0.2 if attempt == 0 else 0.0,
                 }
                 request_kwargs.update(self._reasoning_options(response_model.__name__))
+                if use_artifact_tool:
+                    # A gateway can ignore json_object and return prose. Change
+                    # the transport, keeping the exact task and artifact schema.
+                    request_kwargs.pop("response_format")
+                    request_kwargs["tools"] = [{"type": "function", "function": {
+                        "name": "submit_artifact", "description": "Submit the requested structured artifact.",
+                        "parameters": schema,
+                    }}]
+                    request_kwargs["tool_choice"] = {
+                        "type": "function", "function": {"name": "submit_artifact"}}
                 if correction:
+                    previous_message = {"role": "assistant", "content": previous_content}
+                    if previous_reasoning is not None:
+                        previous_message["reasoning_content"] = previous_reasoning
                     request_kwargs["messages"].extend([
-                        {"role": "assistant", "content": previous_content},
+                        previous_message,
                         {"role": "user", "content": correction},
                     ])
                 if self.deadline is not None:
@@ -376,7 +441,13 @@ class OpenAICompatibleLLM:
                     self.api_wait_seconds = getattr(self, "api_wait_seconds", 0.0) + (
                         active_monotonic() - request_started
                     )
-                content = response.choices[0].message.content or ""
+                message = response.choices[0].message
+                content = message.content or ""
+                if use_artifact_tool:
+                    submissions = [item for item in (getattr(message, "tool_calls", None) or [])
+                                   if item.function.name == "submit_artifact"]
+                    if len(submissions) == 1:
+                        content = submissions[0].function.arguments
                 response_metadata = {
                     'id': getattr(response, 'id', None),
                     'model': getattr(response, 'model', None),
@@ -512,6 +583,15 @@ class OpenAICompatibleLLM:
                 raise LLMTransientError('Provider returned an empty answer after three attempts')
             try:
                 payload = json.loads(_json_object(content))
+                # Some gateways wrap the arguments to submit_artifact in a
+                # single named envelope. Validate the inner payload as usual.
+                if (use_artifact_tool and isinstance(payload, dict) and set(payload) == {'artifact'}
+                        and 'artifact' not in response_model.model_fields):
+                    inner = payload['artifact']
+                    if isinstance(inner, str):
+                        inner = json.loads(inner)
+                    if isinstance(inner, dict):
+                        payload = inner
                 parsed = response_model.model_validate(payload)
                 if response_model.__name__ == 'CandidateProposalArtifact':
                     for candidate in payload.get('candidates', []):
@@ -534,6 +614,9 @@ class OpenAICompatibleLLM:
                 )
                 if attempt < 2:
                     previous_content = content
+                    previous_reasoning = reasoning
+                    if isinstance(exc, json.JSONDecodeError):
+                        use_artifact_tool = True
                     correction = (
                         "\n\nYour previous JSON failed validation with this error:\n"
                         f"{exc}\nReturn a corrected JSON object only. Preserve the research question. "
@@ -573,6 +656,9 @@ class OpenAICompatibleLLM:
         usage: dict | None = None,
         response_metadata: dict | None = None,
     ) -> None:
+        durations = self.__dict__.setdefault('artifact_duration_seconds', {})
+        role = response_model.__name__
+        durations[role] = max(durations.get(role, 0.0), active_monotonic()-started)
         if self.log_path is None:
             return
         record = {

@@ -5,7 +5,18 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
+
+RESEARCH_VARIANTS = ('full', 'flat-retrieval', 'flat-methods', 'flat-memory', 'no-remeasurement', 'no-priority')
+RESEARCH_DECISION_MODES = ('direct', 'slate')
 
 
 class MutationClass(StrEnum):
@@ -176,6 +187,9 @@ class ChangeRequestArtifact(BaseModel):
     relation_warning: str | None = None
     research_question: str
     parent_variant_id: str | None = None
+    start_from_template: bool = Field(default=False, description=(
+        "Start an independent experiment from the protected task template, without inheriting a solution. "
+        "Leave parent_variant_id null and cite motivating results in evidence_parent_ids."))
     # The code parent says which workspace/version is edited.  These optional
     # IDs say which measured outcomes informed the research decision; there
     # may be more than one and they do not imply code inheritance.
@@ -192,6 +206,11 @@ class ChangeRequestArtifact(BaseModel):
     failure_risk: float = Field(default=0.0, ge=0.0, le=1.0)
     rationale: str
     method: MethodDescriptor = Field(default_factory=MethodDescriptor)
+
+    def research_estimates(self) -> dict[str, float | int | None]:
+        """Expose declared forecasts without turning omitted numbers into evidence."""
+        return {key: getattr(self, key) if key in self.model_fields_set else None for key in (
+            'expected_gain', 'information_gain', 'estimated_seconds', 'failure_risk')}
 
 
 class CandidateProposalArtifact(BaseModel):
@@ -358,6 +377,7 @@ class PathNode(BaseModel):
     iteration: int | None = None
     title: str
     parent_variant_id: str | None = None
+    measurement_source_variant_id: str | None = None
     evidence_parent_ids: list[str] = Field(default_factory=list)
     relation: Literal["deepen", "ablate", "combine", "explore", "recover"] = "explore"
     relation_warning: str | None = None
@@ -464,9 +484,36 @@ class ResearchPolicy(BaseModel):
     context: ContextPolicy = Field(default_factory=ContextPolicy)
 
 
+class ResearchSkillEdit(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    operation: Literal['add', 'replace', 'retire']
+    rule_id: str = Field(pattern=r'^[a-z][a-z0-9-]{0,39}$')
+
+
+class ResearchRevision(BaseModel):
+    """An Agent's falsifiable, scoped revision of how to conduct research."""
+    model_config = ConfigDict(extra='forbid')
+    prior_expectation: str = Field(min_length=1, max_length=800)
+    revised_rule: str = Field(min_length=1, max_length=1200)
+    applies_when: str = Field(min_length=1, max_length=800)
+    reconsider_when: str = Field(min_length=1, max_length=800)
+    supporting_ids: list[str] = Field(default_factory=list, max_length=8)
+    challenging_ids: list[str] = Field(default_factory=list, max_length=8)
+    skill_edit: ResearchSkillEdit | None = Field(default=None,
+        description='Optional incremental edit to one scoped project research skill rule when enabled')
+
+    @model_validator(mode='after')
+    def grounded(self) -> ResearchRevision:
+        if not self.supporting_ids and not self.challenging_ids:
+            raise ValueError('A research revision must cite observed project evidence')
+        if set(self.supporting_ids) & set(self.challenging_ids):
+            raise ValueError('Explain mixed evidence in the rule; do not label one record both support and challenge')
+        return self
+
+
 class ContextQuery(BaseModel):
     model_config = ConfigDict(extra='forbid')
-    kind: Literal['methods', 'memory', 'artifact', 'file']
+    kind: Literal['methods', 'memory', 'artifact', 'file', 'deployment']
     ids: list[str] = Field(default_factory=list, max_length=24)
     query: str = Field(default='', max_length=1000)
     direction: Literal['ancestors', 'descendants', 'both'] = 'both'
@@ -494,9 +541,23 @@ class CandidateUpdate(BaseModel):
     reason: str = Field(min_length=1, max_length=1500)
 
 
+class DecisionTest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    question: str = Field(min_length=1, max_length=1200)
+    current_choice: str = Field(min_length=1, max_length=500)
+    outcome_actions: list[str] = Field(min_length=1, max_length=4)
+
+
+class ReviewTrigger(BaseModel):
+    """A researcher-selected condition on already mature deployment feedback."""
+    model_config = ConfigDict(extra='forbid')
+    window_sessions: int = Field(ge=2, le=252)
+    rank_ic_below: float = Field(ge=-1, le=1)
+
+
 class ResearchActionArtifact(BaseModel):
     model_config = ConfigDict(extra='forbid')
-    action: Literal['query', 'probe', 'experiment', 'adjust', 'stop']
+    action: Literal['query', 'probe', 'evaluate', 'compare', 'experiment', 'adjust', 'stop']
     reason: str = Field(min_length=1, max_length=3000)
     candidates: list[ChangeRequestArtifact] = Field(default_factory=list, max_length=12)
     selected_index: int | None = Field(default=None, ge=0)
@@ -504,8 +565,23 @@ class ResearchActionArtifact(BaseModel):
     query: ContextQuery | None = None
     probe: ProbeSpec | None = None
     policy: ResearchPolicy | None = None
+    policy_revision: ResearchRevision | None = None
     candidate_updates: list[CandidateUpdate] = Field(default_factory=list, max_length=24)
     evidence_ids: list[str] = Field(default_factory=list, max_length=24)
+    comparison_variant_ids: list[str] = Field(default_factory=list, max_length=4)
+    decision_test: DecisionTest | None = None
+    selection_basis: Literal['initial', 'measured_superiority', 'exploratory', 'continuation'] | None = Field(
+        default=None, description='On stop: initial selects the first measured recipe before any deployment; measured_superiority requires a positive same-condition paired gain over the deployed recipe; exploratory permits a switch without that evidence; continuation keeps the recipe. Omit on other actions.')
+    selected_version_id: str | None = Field(default=None, description='Only action=stop chooses deployment; omit for other actions.')
+    next_review_after_sessions: int | None = Field(default=None, ge=1, le=504,
+        description='Only action=stop schedules the next review; omit for other actions.')
+    review_trigger: ReviewTrigger | None = Field(default=None,
+        description='Only action=stop sets a future review trigger; omit for other actions.')
+    shadow_variant_id: str | None = Field(default=None,
+        description='Optional measured recipe to track beside the live model when the task enables shadow review.')
+    deployment_update: Literal['refit', 'retain', 'promote_shadow'] = Field(default='refit',
+        description='On stop: refit on mature labels, retain a deployed fit, or promote the exact observed shadow fit. '
+                    'Promotion requires the measured shadow recipe ID. Omit for other actions.')
 
     @model_validator(mode='after')
     def validate_action(self) -> ResearchActionArtifact:
@@ -520,6 +596,96 @@ class ResearchActionArtifact(BaseModel):
             raise ValueError('probe needs command, scope and observation')
         if self.action == 'query' and self.query is None:
             raise ValueError('query needs a ContextQuery')
-        if self.action == 'adjust' and self.policy is None and not self.candidate_updates:
+        if self.action == 'compare' and len(set(self.comparison_variant_ids)) < 2:
+            raise ValueError('compare needs at least two distinct measured versions')
+        if self.action == 'evaluate' and not self.comparison_variant_ids:
+            raise ValueError('evaluate needs at least one measured version')
+        if self.selected_version_id is not None and self.action != 'stop':
+            raise ValueError('selected_version_id chooses deployment when stopping research')
+        if self.selection_basis is not None and self.action != 'stop':
+            raise ValueError('selection_basis describes deployment when stopping research')
+        if self.deployment_update == 'promote_shadow' and self.selected_version_id is None:
+            raise ValueError('promote_shadow requires the observed shadow recipe ID')
+        if (self.next_review_after_sessions is not None or self.review_trigger is not None
+                or self.shadow_variant_id is not None
+                or self.deployment_update != 'refit') and self.action != 'stop':
+            raise ValueError('deployment and next-review choices belong to stop')
+        if (self.action == 'adjust' and self.policy is None and not self.candidate_updates
+                and not (self.policy_revision and self.policy_revision.skill_edit)):
             raise ValueError('adjust needs a policy or candidate updates')
+        if self.policy_revision is not None and self.action != 'stop' and (
+            self.action != 'adjust' or (self.policy is None and not self.policy_revision.skill_edit)
+        ):
+            raise ValueError('policy_revision accompanies stop, or adjust with an updated policy')
         return self
+
+
+class ResearchDecisionSlate(BaseModel):
+    """Executable alternatives proposed before the system collects option-specific evidence."""
+
+    model_config = ConfigDict(extra='forbid')
+    alternatives: list[ResearchActionArtifact] = Field(min_length=1, max_length=4)
+    only_viable_reason: str | None = Field(default=None, min_length=1, max_length=700)
+    _rejected_alternatives: list[dict[str, str]] = PrivateAttr(default_factory=list)
+    _referenced_draft_ids: dict[int, str] = PrivateAttr(default_factory=dict)
+
+    @model_validator(mode='wrap')
+    @classmethod
+    def preserve_valid_alternatives(cls, raw, handler):
+        if not isinstance(raw, dict) or not isinstance(raw.get('alternatives'), list):
+            return handler(raw)
+        supplied = raw['alternatives']
+        if not 1 <= len(supplied) <= 4:
+            return handler(raw)
+        accepted, rejected, referenced_draft_ids = [], [], {}
+        for index, item in enumerate(supplied, 1):
+            referenced_id = None
+            if (isinstance(item, dict) and item.get('candidate_id') and not item.get('candidates')
+                    and item.get('selected_index') == 0):
+                # An archived proposal is already selected by ID. Some responses
+                # also include the default index although no draft is supplied.
+                item = {key: value for key, value in item.items() if key != 'selected_index'}
+            elif (isinstance(item, dict) and item.get('action') == 'experiment'
+                  and isinstance(item.get('candidate_id'), str)
+                  and isinstance(item.get('candidates'), list) and len(item['candidates']) == 1
+                  and item.get('selected_index') in (None, 0)):
+                referenced_id = item['candidate_id']
+                item = {**item, 'candidate_id': None, 'selected_index': 0}
+            try:
+                action = ResearchActionArtifact.model_validate(item)
+                if len(action.candidates) > 1:
+                    raise ValueError('Put each implementation in its own alternative')
+            except ValueError as exc:
+                detail = exc.errors()[0]['msg'] if isinstance(exc, ValidationError) else str(exc)
+                rejected.append({'option_id': f'proposal-slot-{index}',
+                                 'reason': detail[:240]})
+                continue
+            if referenced_id:
+                referenced_draft_ids[len(accepted) + 1] = referenced_id
+            accepted.append(action)
+        if not accepted:
+            return handler(raw)
+        edited = {**raw, 'alternatives': accepted}
+        if rejected and len(accepted) == 1:
+            edited['only_viable_reason'] = 'One alternative survived schema validation.'
+        slate = handler(edited)
+        slate._rejected_alternatives = rejected
+        slate._referenced_draft_ids = referenced_draft_ids
+        return slate
+
+    @model_validator(mode='after')
+    def validate_alternatives(self) -> ResearchDecisionSlate:
+        if len(self.alternatives) == 1 and not self.only_viable_reason:
+            raise ValueError('One alternative requires an explanation of why others are not viable')
+        if any(len(action.candidates) > 1 for action in self.alternatives):
+            raise ValueError('Put competing implementations in separate alternatives')
+        return self
+
+
+class ResearchDecisionSelection(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    option_id: str = Field(min_length=1, max_length=50)
+    reason: str = Field(min_length=1, max_length=1600)
+    evidence_ids: list[str] = Field(default_factory=list, max_length=8)
+    skill_revision: ResearchRevision | None = Field(default=None,
+        description='Optional scoped skill edit accompanying an enabled handoff')

@@ -239,6 +239,10 @@ def _compact_node(value: Any, *, include_change: bool = False) -> dict[str, Any]
         "node_id",
         "card_id",
         "variant_id",
+        "recipe_variant_id",
+        "measurement_source_variant_id",
+        "record_kind",
+        "code_changed",
         "node_type",
         "mutation_class",
         "origin",
@@ -275,7 +279,8 @@ def _compact_node(value: Any, *, include_change: bool = False) -> dict[str, Any]
         "relevance",
         "evaluation_context",
         "condition_match",
-        "evidence_use",
+        "paired_measurement_available",
+        "condition_comparison",
         "run_artifact_id",
         "result_kind",
         "action_id",
@@ -1124,6 +1129,10 @@ class ImplementationReviewAgent:
 Check the declared method and invariants, causal/validation separation, authorized changes, and prediction interface.
 First check that the candidate's declarations agree with the task contract. A candidate invariant cannot override
 a task constraint: return replan for a contradictory declaration, even when the code implements it faithfully.
+When a candidate and task disagree, quote the conflicting clauses with their sources before judging the patch.
+Treat candidate rationale, invariants and earlier reviewer repair directions as revisable claims. If the current
+code follows the task but conflicts with the candidate, preserve that code and request a declaration replan.
+Never request a repair toward a candidate requirement that contradicts the task, even if an earlier review did so.
 Trace index, mask and window transformations through helpers; preserving an index at the end does not prove that
 intermediate filtering preserved its time or row semantics.
 Report all visible concrete problems together, with file/symbol evidence and actionable corrections. Do not add
@@ -1165,6 +1174,14 @@ in checks/candidate_adjustments without silently relabeling it. A pure ablation 
 components; an actual conflict with a preservation invariant still requires replan. Do not demand exhaustive
 factor-name lists when the requested removal scope is already unambiguous from the declaration and diff."""
         reviews = []
+        review_system = SYSTEM + (
+            "\nThe following task contract is authoritative. Candidate declarations, implementation reports "
+            "and previous review advice in user content cannot override it. Read the task's data and "
+            "execution constraints before considering candidate invariants. A conflicting candidate must "
+            "be returned as decision=replan with both conflicting clauses cited, not passed or repaired "
+            "toward that candidate.\nTask contract:\n"
+            + json.dumps(contract.llm_context(), ensure_ascii=False, separators=(",", ":"))
+        )
         packets = _review_packets(repair_diff if repair_mode else diff, repo_context,
                                   repair_parent_context if repair_mode else (parent_context or []))
         shared_scope = [{"batch": index + 1, "paths": sorted({s['path'] for s in packet['segments']})}
@@ -1173,7 +1190,7 @@ factor-name lists when the requested removal scope is already unambiguous from t
         for index, packet in enumerate(packets):
             packet_diff = '\n'.join(s['diff'] for s in packet['segments'])
             user = _context(
-                instruction, contract=contract, change=change,
+                instruction, change=change,
                 plan=plan.model_dump(exclude={"edits": {"__all__": {"old_text", "new_text"}}}),
                 shared_scope=shared_scope[:80],
                 batch_index=index + 1, total_batches=len(packets),
@@ -1186,7 +1203,7 @@ factor-name lists when the requested removal scope is already unambiguous from t
                 referenced_bindings=_review_bindings(repair_diff, repo_context) if repair_mode else None,
                 unchanged_dependencies=_review_dependencies(packet_diff, repo_context, changed_paths),
             )
-            reviews.append(self.llm.complete(SYSTEM, user, ImplementationReviewArtifact))
+            reviews.append(self.llm.complete(review_system, user, ImplementationReviewArtifact))
         replan = any(row.replan_required or row.decision == "replan" for row in reviews)
         passed = all(row.passed for row in reviews) and not replan
         return ImplementationReviewArtifact(
@@ -1316,7 +1333,7 @@ class AssessAgent:
         run: RunArtifact,
     ) -> AssessmentArtifact:
         user = _context(
-            """Assess a successfully measured run. Compare it with the project-wide
+            """Assess a successfully measured run. Compare it with the current-condition
 incumbent and the relevant parent, while also considering information value and
 future path potential. Adopt only when the measured primary metric improves the
 incumbent and the task contract's constraints pass; exploratory subgroup or auxiliary goals are diagnostics,
@@ -1333,6 +1350,9 @@ near-duplicate Evidence Agent follow-up. In the same response, populate
 reusable_conclusion with the measured finding and its uncertainty, and
 applicable_conditions with the conditions under which it applies. Do not
 invent evidence. Distinguish an observed improvement from an explanation of its cause;
+When run.comparison is unavailable, a new window's first valid checkpoint can be adopted without
+establishing improvement over the historical parent or deployed model. Preserve this uncertainty in memory;
+forward deployment feedback and validation from different dates are not a matched comparison.
 an expected mathematical consequence of a transformation does not distinguish competing causes.
 Keep next_question focused on an actionable improvement to the primary metric.
 Use the run's implementation_summary to distinguish actual implemented components from the original proposal.

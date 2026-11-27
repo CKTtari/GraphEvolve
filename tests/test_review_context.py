@@ -31,11 +31,13 @@ def test_actual_unified_diff_attaches_correct_files_and_source_versions():
 
 def test_repair_review_uses_delta_current_bindings_and_previous_implementation(tmp_path):
     requests = []
+    systems = []
 
     class CaptureLLM:
         supports_implementation_review = True
 
         def complete(self, system, user, response_model):
+            systems.append(system)
             requests.append(json.loads(user.split('Context:\n', 1)[1]))
             return ImplementationReviewArtifact(passed=True, decision='pass', summary='fixed')
 
@@ -58,6 +60,8 @@ def test_repair_review_uses_delta_current_bindings_and_previous_implementation(t
         repair_parent_context=[{'path': 'solution.py', 'content': 'mask = dates < cutoff\nfit = train\n'}])
     assert len(requests) == 1
     request = requests[0]
+    assert json.loads(systems[0].split('Task contract:\n', 1)[1]) == contract.llm_context()
+    assert 'contract' not in request
     assert request['review_scope'] == 'repair_delta'
     assert 'unrelated = 0' not in json.dumps(request)
     assert 'mask = dates < cutoff' in json.dumps(request['referenced_bindings'])

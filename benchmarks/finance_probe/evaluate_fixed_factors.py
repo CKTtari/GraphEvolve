@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from lightgbm import LGBMRegressor
+from learner_profiles import fit as fit_profile, predict as predict_profile
 
 
 def load_features(path: Path, train_rows: int, test_ids: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -33,9 +34,15 @@ def main() -> None:
     labels = pd.read_csv('test_labels.csv')
     train, test = load_features(Path('factor_features.npz'), len(target), labels.id.to_numpy())
     valid = np.isfinite(target)
-    model = LGBMRegressor(**config['parameters'])
-    model.fit(train[valid], target[valid])
-    prediction = model.predict(test)
+    learner_path = Path('learner.json')
+    if not learner_path.is_file():
+        prediction = LGBMRegressor(**config['parameters']).fit(train[valid], target[valid]).predict(test)
+    else:
+        learner = json.loads(learner_path.read_text(encoding='utf8'))
+        if learner['name'] == 'lightgbm' and not learner.get('parameters'):
+            learner['parameters'] = config['parameters']
+        model = fit_profile(learner, train[valid], target[valid])
+        prediction = predict_profile(model, test)
     if not np.isfinite(prediction).all():
         raise ValueError('fixed learner produced invalid predictions')
     pd.DataFrame({'id': labels.id, 'score': prediction}).to_csv('predictions.csv', index=False)

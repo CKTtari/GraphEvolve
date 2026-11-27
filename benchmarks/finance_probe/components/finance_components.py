@@ -145,12 +145,33 @@ def cross_sectional_normalize(frame: pd.DataFrame, *, date_column: str, columns:
         if not 0 <= lower < upper <= 1:
             raise ValueError('clip_quantiles must satisfy 0 <= lower < upper <= 1')
         grouped = values.groupby(groups, sort=False)
-        values = values.clip(lower=grouped.transform(lambda s: s.quantile(lower)),
-                             upper=grouped.transform(lambda s: s.quantile(upper)))
+        values = values.clip(lower=grouped.transform('quantile', q=lower),
+                             upper=grouped.transform('quantile', q=upper))
     grouped = values.groupby(groups, sort=False)
     if method == 'rank':
         return grouped.rank(pct=True, method='average')
-    return (values - grouped.transform('mean')) / grouped.transform(lambda s: s.std(ddof=ddof)).replace(0, np.nan)
+    return (values - grouped.transform('mean')) / grouped.transform('std', ddof=ddof).replace(0, np.nan)
+
+
+def conditional_rolling_std(values: pd.Series, *, groups: pd.Series, condition: pd.Series,
+                            window: int, min_periods: int, min_selected: int, ddof: int = 1):
+    """Trailing group standard deviation of condition-selected observations.
+
+    Positions must include missing sessions. min_periods counts all nonmissing
+    values in the window; min_selected counts condition-selected values. Supply
+    the condition, window and grouping explicitly; no financial factor is chosen.
+    Uses compiled rolling statistics rather than a Python callback per window.
+    """
+    if (not values.index.equals(groups.index) or not values.index.equals(condition.index)
+            or groups.isna().any() or not 1 <= min_periods <= window
+            or not 1 <= min_selected <= window or ddof < 0):
+        raise ValueError('Require aligned groups/condition and valid window/count parameters')
+    selected = values.where(condition.fillna(False))
+    result = selected.groupby(groups, sort=False).transform(
+        lambda s: s.rolling(window, min_periods=min_selected).std(ddof=ddof))
+    count = values.groupby(groups, sort=False).transform(
+        lambda s: s.rolling(window, min_periods=1).count())
+    return result.where(count >= min_periods)
 
 
 def ranking_relevance(target: pd.Series, *, dates: pd.Series, grades: int) -> pd.Series:
@@ -199,7 +220,7 @@ def component_catalog() -> dict:
 
     transforms = [chronological_split, align_trading_sessions, session_lag, session_rolling,
                   cross_sectional_rank, cross_sectional_normalize, ranking_relevance, prediction_frame,
-                  write_factor_features]
+                  write_factor_features, conditional_rolling_std]
     constructors = [ridge_regressor, random_forest_regressor, lightgbm_regressor, lightgbm_ranker]
     return {
         'usage': 'All components are optional and editable. No features, windows or model are selected. '

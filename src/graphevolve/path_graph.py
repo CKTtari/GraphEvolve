@@ -115,6 +115,14 @@ class ExperimentPathGraph:
         )
         self._save()
 
+    def execution_parent(self, node_id: str) -> str | None:
+        """Return the recorded code base, including root proposals and older graphs."""
+        node = self.graph.nodes[node_id]
+        if node.get("node_type") == "proposal":
+            return next((source for source in self.graph.predecessors(node_id)
+                         if self.graph.edges[source, node_id].get("edge_type") in {"candidate", "lineage"}), None)
+        return node.get("parent_variant_id")
+
     def attach_proposals(
         self,
         parent_variant_id: str | None,
@@ -152,6 +160,8 @@ class ExperimentPathGraph:
                 (node_id, data) for node_id, data in self.graph.nodes(data=True)
                 if data.get("method_signature") == signature
                 and data.get("result_kind", "experiment") == result_kind
+                and data.get("node_type") in {"proposal", "outcome"}
+                and self.execution_parent(node_id) == parent_variant_id
             ]
             measured = any(data.get("node_type") == "outcome" for _, data in matching)
             pending = next(((node_id, data) for node_id, data in matching
@@ -159,18 +169,22 @@ class ExperimentPathGraph:
                             and data.get("status") in {"proposed", "ranked"}), None)
             if pending and not measured and not change.repeat_reason:
                 existing_id, data = pending
-                forecast = {key: getattr(change, key) for key in (
-                    "expected_gain", "information_gain", "estimated_seconds", "failure_risk", "rationale"
-                )}
-                if (any(data.get("change_request", {}).get(key) != value for key, value in forecast.items())
+                estimates = change.research_estimates()
+                saved = data["change_request"]
+                if (any(saved.get(key) != value for key, value in estimates.items())
+                        or saved.get("rationale") != change.rationale
                         or data.get("estimate_reference_metric") != incumbent_metric):
-                    data.update(forecast, estimate_reference_metric=incumbent_metric,
+                    data.update({key: getattr(change, key) for key in estimates}, rationale=change.rationale,
+                                estimate_reference_metric=incumbent_metric,
                                 estimate_iteration=iteration)
-                    data["change_request"].update(forecast)
-                    previous_parent = next((source for source in self.graph.predecessors(existing_id)
-                                            if self.graph.edges[source, existing_id].get("edge_type") == "candidate"), None)
-                    refreshed = ChangeRequestArtifact.model_validate(data["change_request"])
-                    attached.append((str(existing_id), refreshed.model_copy(update={"parent_variant_id": previous_parent})))
+                    for key, value in estimates.items():
+                        if value is None:
+                            saved.pop(key, None)
+                        else:
+                            saved[key] = value
+                    saved["rationale"] = change.rationale
+                    refreshed = ChangeRequestArtifact.model_validate(saved)
+                    attached.append((str(existing_id), refreshed.model_copy(update={"parent_variant_id": parent_variant_id})))
                 continue
             rejected_sources = [
                 node_id
@@ -178,25 +192,20 @@ class ExperimentPathGraph:
                 if data.get("node_type") == "proposal"
                 and data.get("status") == "replan_rejected"
                 and data.get("iteration") == iteration
+                and self.execution_parent(node_id) == parent_variant_id
                 and (
                     data.get("method_signature") == signature
                     or data.get("question") == change.research_question
                 )
             ]
-            # A method node is global to the project.  Do not create a second
-            # executable node for an identical method; the existing node stays
-            # available as history and can be revisited when new evidence
-            # changes its priority.
+            # The same change on another base is a different experiment.
             if not change.repeat_reason and any(
-                data.get("method_signature") == signature
-                and data.get("result_kind", "experiment") == result_kind
-                and data.get("node_type") in {"proposal", "outcome"}
-                and (
+                (
                     data.get("status") != "replan_rejected"
                     or data.get("change_request", {}).get("required_invariants")
                     == change.required_invariants
                 )
-                for _, data in self.graph.nodes(data=True)
+                for _, data in matching
             ):
                 continue
             self.graph.add_node(
@@ -219,7 +228,8 @@ class ExperimentPathGraph:
                 status="proposed",
                 method_signature=signature,
                 result_kind=result_kind,
-                change_request=change.model_dump(mode="json"),
+                change_request=change.model_dump(mode="json", exclude={
+                    key for key, value in change.research_estimates().items() if value is None}),
             )
             if parent_variant_id:
                 self.graph.add_edge(
@@ -252,7 +262,7 @@ class ExperimentPathGraph:
                     status="proposed",
                     edge_type="root",
                     label=f"root: {relation}",
-                    reason="首轮候选没有代码父版本，连接到项目根节点；候选之间的差异由各自 method 和 relation 表示。",
+                    reason="该候选从任务模板独立实现，未继承已有方案代码。",
                     target_change=self._change_payload(proposal_id),
                 )
             attached.append((proposal_id, change))
@@ -503,8 +513,8 @@ class ExperimentPathGraph:
         """Rehydrate unexecuted method nodes for a later path comparison."""
 
         measured_signatures = {
-            (data.get("result_kind", "experiment"), str(data.get("method_signature")))
-            for _, data in self.graph.nodes(data=True)
+            (data.get("result_kind", "experiment"), str(data.get("method_signature")), self.execution_parent(node_id))
+            for node_id, data in self.graph.nodes(data=True)
             if data.get("node_type") == "outcome" and data.get("method_signature")
         }
         result: list[tuple[str, ChangeRequestArtifact]] = []
@@ -513,23 +523,17 @@ class ExperimentPathGraph:
             if not raw_change:
                 continue
             change = ChangeRequestArtifact.model_validate(raw_change)
+            parent_id = self.execution_parent(str(row["node_id"]))
             # A pending node may be revisited after new evidence, but an exact
             # measured method is not a new experiment. Require the agent to
             # declare what changed before putting it back in the executable
             # frontier. This keeps historical alternatives visible without
             # spending rounds on an identical rerun.
             if (
-                (row.get("result_kind", "experiment"), method_signature(change)) in measured_signatures
+                (row.get("result_kind", "experiment"), method_signature(change), parent_id) in measured_signatures
                 and not change.repeat_reason
             ):
                 continue
-            parent_ids = [
-                parent_id
-                for parent_id in self.graph.predecessors(str(row["node_id"]))
-                if self.graph.edges[parent_id, str(row["node_id"])].get("edge_type")
-                in {"candidate", "lineage"}
-            ]
-            parent_id = parent_ids[0] if parent_ids else None
             change = change.model_copy(
                 update={"parent_variant_id": parent_id}
             )
@@ -841,13 +845,25 @@ class ExperimentPathGraph:
         calibrated_candidates = [self.calibrate(self._current_forecast(candidate, maximize_metric),
                                                 maximize_metric) for candidate in candidates]
         gains = [candidate.expected_gain for candidate in calibrated_candidates if candidate.expected_gain > 0]
+        contexts = [candidate.evaluation_context for candidate in calibrated_candidates
+                    if candidate.evaluation_context]
         for _, data in self.graph.nodes(data=True):
             parent_id = data.get('parent_variant_id')
-            if data.get('node_type') != 'outcome' or data.get('metric') is None or parent_id not in self.graph:
+            if (data.get('node_type') != 'outcome' or data.get('metric') is None
+                    or data.get('status') == 'failed' or data.get('measurement_source_variant_id')
+                    or parent_id not in self.graph):
                 continue
-            parent_metric = self.graph.nodes[parent_id].get('metric')
+            parent = self.graph.nodes[parent_id]
+            if (data.get('evaluation_context') != parent.get('evaluation_context')
+                    or (contexts and data.get('evaluation_context') not in contexts)):
+                continue
+            parent_metric = parent.get('metric')
             if parent_metric is not None:
-                gain = (float(data['metric'])-float(parent_metric)) * (1 if maximize_metric else -1)
+                comparison = data.get('comparison') or {}
+                if contexts and comparison.get('status') != 'paired':
+                    continue
+                gain = (comparison['gain'] if comparison.get('status') == 'paired'
+                        else (float(data['metric'])-float(parent_metric)) * (1 if maximize_metric else -1))
                 if gain > 0:
                     gains.append(gain)
         # Raw metric deltas (e.g. RankIC 0.001) cannot be added directly to
@@ -879,6 +895,8 @@ class ExperimentPathGraph:
     def _current_forecast(self, candidate: CandidatePath, maximize_metric: bool) -> CandidatePath:
         """An old expected gain is relative to the incumbent at estimation time."""
         node = self.graph.nodes.get(candidate.variant_id, {})
+        if candidate.evaluation_context and node.get('evaluation_context') != candidate.evaluation_context:
+            return candidate.model_copy(update={'expected_gain': 0.0})
         if "estimate_reference_metric" not in node:
             return candidate  # Legacy callers without forecast provenance.
         metrics = [float(data["metric"]) for _, data in self.graph.nodes(data=True)
@@ -1217,27 +1235,14 @@ class ExperimentPathGraph:
     def _relation_warning(
         parent_method: dict[str, Any] | None, change: ChangeRequestArtifact
     ) -> str | None:
-        """Report a semantic mismatch without rewriting the Agent's label."""
+        """Check an explicit declaration, never infer intent from free-form keys.
 
-        if not parent_method:
-            return None
-        parent = MethodDescriptor.model_validate(parent_method)
-        changed = set(change.method.changed_factors)
-        if not changed:
-            changed = {
-                key
-                for key, value in change.method.components.items()
-                if parent.components.get(key) != value
-            }
-        values = {str(change.method.components.get(key, "")).lower() for key in changed}
-        removed = set(parent.components).difference(change.method.components)
-        looks_like_ablation = bool(removed) or any(
-            value in {"none", "off", "removed", "disabled"} for value in values
-        )
-        if looks_like_ablation and change.relation != "ablate":
-            return "组件图看起来移除了父版本因素，但候选未声明 ablate；请确认这是有意消融还是完整方法演进。"
-        if change.relation == "ablate" and not looks_like_ablation:
-            return "候选声明为 ablate，但组件图没有显示被移除或关闭的父版本因素；请明确消融对象。"
+        Component names are descriptions rather than a stable code schema.
+        Replacement, regrouping and omission do not establish an ablation.
+        The implementation review checks actual edits against declared intent.
+        """
+        if change.relation == "ablate" and not change.method.changed_factors:
+            return "消融实验应在 changed_factors 中明确实验对象。"
         return None
 
     def relation_warning_for(

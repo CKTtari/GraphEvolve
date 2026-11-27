@@ -797,7 +797,7 @@ def test_path_graph_keeps_directed_history_and_matched_branches(tmp_path: Path) 
     assert ancestor["edge_trace"][0]["relation"] == "deepen"
 
 
-def test_path_graph_preserves_agent_relation_and_flags_component_mismatch(tmp_path: Path) -> None:
+def test_path_graph_preserves_intent_without_inference_from_component_keys(tmp_path: Path) -> None:
     graph = ExperimentPathGraph(tmp_path / "graph.json")
     graph.add_node(
         PathNode(
@@ -851,7 +851,9 @@ def test_path_graph_preserves_agent_relation_and_flags_component_mismatch(tmp_pa
         for node_id, data in graph.graph.nodes(data=True)
         if data.get("title") == "word-only control"
     )
-    assert graph.graph.nodes[standalone_id]["relation_warning"]
+    # Free-form component keys can be regrouped or replaced. Neither that nor
+    # component removal establishes the Agent's experimental intent.
+    assert not graph.graph.nodes[standalone_id].get("relation_warning")
 
     explicit_ablation = standalone.model_copy(
         update={
@@ -1161,7 +1163,7 @@ def test_pending_forecast_tracks_incumbent_and_can_be_refreshed(
     # Refreshing a pending estimate reuses its identity and original lineage.
     edges = list(graph.graph.edges)
     updated = change.model_copy(update={'expected_gain': 0.004, 'rationale': 'new evidence'})
-    refreshed_id, refreshed = graph.attach_proposals('best', [updated], 2, incumbent_metric=best)[0]
+    refreshed_id, refreshed = graph.attach_proposals('reference', [updated], 2, incumbent_metric=best)[0]
     assert refreshed_id == proposal_id
     assert refreshed.parent_variant_id == 'reference'
     assert list(graph.graph.edges) == edges
@@ -2520,7 +2522,7 @@ def test_dashboard_shows_brand_score_series_and_candidate_comparison(tmp_path: P
     assert 'session.json' in html and 'syncRunStatus' in html
 
 
-def test_dashboard_is_available_immediately_after_session_creation(tmp_path: Path) -> None:
+def test_dashboard_is_available_immediately_after_session_creation(tmp_path: Path, monkeypatch) -> None:
     template = tmp_path / "template"
     template.mkdir()
     contract = TaskContract(
@@ -2546,6 +2548,27 @@ def test_dashboard_is_available_immediately_after_session_creation(tmp_path: Pat
     )
     assert dashboard.exists()
     assert "GraphEvolve v" in dashboard.read_text(encoding="utf-8")
+    first = trail.session_id
+    trail.projects.append_event(trail.project, first, 'research_action_started',
+                                {'action_id': 'first-action', 'action': 'probe', 'action_index': 1})
+    second = trail.projects.start_session(trail.project)
+    trail.projects.append_event(trail.project, second.session_id, 'research_action_started',
+                                {'action_id': 'second-action', 'action': 'stop', 'action_index': 1})
+    project_path = trail.projects.project_path(trail.project)
+    (project_path/'stream_progress.json').write_text(
+        json.dumps({'status': 'completed'}), encoding='utf8')
+    captured = []
+    monkeypatch.setattr('graphevolve.orchestrator.write_dashboard',
+                        lambda target, payload: captured.append(payload) or Path(target))
+    trail.export_dashboard(project_path/'dashboard.html', session_id=second.session_id)
+    project_actions = [event for event in captured[-1]['events']
+                       if event['kind'] == 'research_action_started']
+    assert [event['payload']['action_id'] for event in project_actions] == ['first-action', 'second-action']
+    assert [event['stage_index'] for event in project_actions] == [1, 2]
+    assert captured[-1]['event_scope'] == 'project'
+    trail.export_dashboard(dashboard, session_id=first)
+    assert captured[-1]['event_scope'] == 'session'
+    assert not any(event['payload'].get('action_id') == 'second-action' for event in captured[-1]['events'])
 
 
 def test_orchestrator_repairs_a_failed_generated_program(tmp_path: Path) -> None:

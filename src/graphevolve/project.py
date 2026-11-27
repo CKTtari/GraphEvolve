@@ -212,6 +212,8 @@ class ProjectManager:
         session: SessionRecord,
         contract: TaskContract,
         parent_variant_id: str | None,
+        *,
+        from_baseline: bool = False,
     ) -> CandidateRecord:
         """Create a candidate branch/worktree and hydrate task data into it."""
 
@@ -220,7 +222,8 @@ class ProjectManager:
             # Old, unadopted outcomes can have source only in their worktree.
             # Preserve that version rather than silently inheriting the incumbent.
             self.checkpoint_candidate(project, parent, contract)
-        parent_commit = parent.commit if parent and parent.commit else project.incumbent_commit
+        fallback = project.baseline_commit if from_baseline else project.incumbent_commit
+        parent_commit = parent.commit if parent and parent.commit else fallback
         variant_id = uuid.uuid4().hex
         branch = f"graphevolve/{session.session_id}/{variant_id[:10]}"
         # Worktrees need a deliberately short on-disk path on Windows. The full
@@ -260,6 +263,18 @@ class ProjectManager:
         )
         return record
 
+    def missing_source_files(
+        self, project: ProjectRecord, parent_variant_id: str | None, paths: list[str],
+    ) -> list[str]:
+        """Check the sources that a command-only probe would inherit."""
+        parent = self.get_candidate(project, parent_variant_id) if parent_variant_id else None
+        if parent is not None and parent.commit is None:
+            return [path for path in paths if not (Path(parent.workspace) / path).is_file()]
+        commit = parent.commit if parent else project.incumbent_commit
+        tracked = self._git(Path(project.repository), 'ls-tree', '-r', '-z', '--name-only',
+                            commit, '--', *paths).split('\0')
+        return [path for path in paths if path not in tracked]
+
     def record_candidate(
         self,
         project: ProjectRecord,
@@ -291,6 +306,19 @@ class ProjectManager:
         candidate.updated_at = _now()
         self._write_candidate(project, candidate)
         return candidate
+
+    def verify_frozen_candidate(self, candidate: CandidateRecord, contract: TaskContract) -> None:
+        """Bind a measurement to its existing commit after checking its sources."""
+        workspace = Path(candidate.workspace)
+        paths = contract.editable_paths or [contract.solution_entrypoint]
+        status = self._git(workspace, '--no-optional-locks', 'status', '--porcelain',
+                           '--untracked-files=all', '--', *paths)
+        head = self._git(workspace, 'rev-parse', 'HEAD').strip()
+        if status or head != candidate.parent_commit:
+            raise ValueError('Frozen-code evaluation changed its source files or commit')
+        candidate.commit = head
+        candidate.source_files = sorted({p.relative_to(workspace).as_posix()
+                                         for pattern in paths for p in workspace.glob(pattern) if p.is_file()})
 
     def adopt_candidate(
         self,
@@ -428,7 +456,7 @@ class ProjectManager:
         )
         if completed.returncode != 0:
             raise RuntimeError(
-                f"git {' '.join(args)} failed: {completed.stderr.strip()}"
+                f"git {' '.join(args)} failed (exit {completed.returncode}): {completed.stderr.strip()}"
             )
         return completed.stdout
 

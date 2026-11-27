@@ -35,11 +35,48 @@ def test_paired_credit_preserves_alignment_sign_and_block_disagreement():
     comparison = compare_runs(parent, current, parent_variant_id='p', parent_run_id='r', maximize=True)
     assert comparison['status'] == 'paired' and comparison['gain'] == pytest.approx(0.05)
     assert comparison['mixed_block_signs'] and comparison['credit_scope'] == 'whole_declared_change'
+    assert comparison['favored_version_role'] == 'current'
     assert [b['gain'] for b in comparison['blocks']] == pytest.approx([0.2, -0.1])
-    assert compare_runs(parent, current, parent_variant_id='p', parent_run_id='r', maximize=False)['gain'] < 0
+    minimized = compare_runs(parent, current, parent_variant_id='p', parent_run_id='r', maximize=False)
+    assert minimized['gain'] < 0 and minimized['favored_version_role'] == 'parent'
     current.comparison = comparison
     packed = _compact_run(current.model_dump())
     assert packed['comparison'] == comparison and 'evaluation_evidence' not in packed
+
+
+def test_dated_comparison_preserves_recent_sign_against_full_window():
+    parent, current = measured((.3, .3, .3, .3)), measured((.0, .1, .1, .4))
+    for run in (parent, current):
+        for month, unit in enumerate(run.evaluation_evidence.units, 1):
+            unit.unit_id = f'2024-{month:02d}-02'
+    comparison = compare_runs(parent, current, parent_variant_id='p', parent_run_id='r', maximize=True)
+    assert comparison['gain'] < 0
+    rows = comparison['recent_months']
+    assert [row['month'] for row in rows] == ['2024-02', '2024-03', '2024-04']
+    assert [row['units'] for row in rows] == [1, 1, 1]
+    assert rows[-1]['gain'] == pytest.approx(.1)
+    current.evaluation_evidence.units[-1].unit_id = '2024-04-03'
+    unpaired = compare_runs(parent, current, parent_variant_id='p', parent_run_id='r', maximize=True)
+    assert 'recent_months' not in unpaired and unpaired['reason'] == 'evaluation_units_mismatch'
+
+
+@pytest.mark.parametrize('limit', [2200, 10000])
+def test_context_names_favored_recipe_when_comparison_reference_is_reversed(limit):
+    from graphevolve.research_actions import pack_evidence_context
+    stronger, weaker = measured((.04,.06)), measured((.02,.04))
+    comparison = compare_runs(stronger, weaker, parent_variant_id='strong', parent_run_id='fit', maximize=True)
+    comparison['interpretation'] = 'Archived commentary duplicated beside the numeric evidence. ' * 60
+    workspace = {'versions': [], 'current_evaluation_context': {'protocol_id':'same'},
+        'paired_effects': [{'reference_variant_id':'strong', 'alternative_variant_id':'weak',
+                            'measurements':[comparison]}]}
+    original = json.dumps(workspace, sort_keys=True)
+    result = pack_evidence_context(workspace,limit)
+    row = result['paired_effects'][0]['measurements'][0]
+    assert row['gain'] == pytest.approx(-.02)
+    assert row['favored_variant_id'] == 'strong'
+    assert 'positive favors alternative' in row['gain_definition']
+    assert ('content_form' in result) == (limit == 2200)
+    assert json.dumps(workspace,sort_keys=True) == original
 
 
 @pytest.mark.parametrize('corruption', ['protocol', 'units', 'duplicate', 'blocks', 'mean', 'failure'])
@@ -74,7 +111,13 @@ def test_graph_memory_keeps_measured_difference_and_marks_changed_conditions(tmp
     edge = next(e for e in memory.graph.edges if e['source'] == parent.card_id and e['target'] == card.card_id)
     assert edge['evidence_kind'] == 'paired_measurement' and edge['comparison'] == comparison
     found = memory.search('t', 'a', seed_variant_ids=['c'], evaluation_context={'protocol_id': 'new'})[0]
-    assert found['condition_match'] is False and found['evidence_use'] == 'hypothesis_only_until_revalidated'
+    assert found['condition_match'] is False and found['paired_measurement_available'] is True
+    assert found['condition_comparison'] == {
+        'same': {},
+        'different': {'protocol_id': {'recorded': 'same', 'current': 'new'}},
+        'recorded_only': {},
+        'current_only': {},
+    }
     assert _compact_node(found)['comparison'] == comparison
     assert memory.for_variant('c').run_artifact_id == 'new'
 
@@ -121,6 +164,30 @@ def test_similar_methods_do_not_transfer_gain_for_a_different_whole_change(tmp_p
         expected_gain=0.01, information_gain=0.5, estimated_seconds=1, failure_risk=0,
         evaluation_context={'p': 'same'}, method=MethodDescriptor(family='ranker', changed_factors=factors))
     assert graph.calibrate(candidate).expected_gain == candidate.expected_gain
+
+
+def test_ranking_gain_scale_excludes_cross_window_and_frozen_measurements(tmp_path):
+    from graphevolve.schemas import ValueWeights
+
+    graph = ExperimentPathGraph(tmp_path / 'graph.json')
+    context = {'window': 'current'}
+    for name, parent, metric, conditions, source, gain in [
+        ('base', None, 0.02, context, None, None),
+        ('edited', 'base', 0.05, context, None, 0.03),
+        ('shifted', 'base', 0.9, {'window': 'other'}, None, 0.88),
+        ('frozen', 'base', 0.8, context, 'base', 0.78),
+    ]:
+        graph.add_node(PathNode(variant_id=name, parent_variant_id=parent, title=name,
+            mutation_class=MutationClass.IMPLEMENTATION, question='measure', evidence_summary='observed',
+            status='adopted', metric=metric, evaluation_context=conditions,
+            measurement_source_variant_id=source,
+            comparison={'status': 'paired', 'gain': gain} if gain is not None else {}))
+    candidate = CandidatePath(variant_id='next', title='next', relation='explore',
+        expected_gain=0.01, information_gain=0.5, estimated_seconds=10, failure_risk=0,
+        evaluation_context=context, method=MethodDescriptor(family='new', changed_factors=['new']))
+    graph.graph.add_node('next', evaluation_context=context)
+    graph.rank([candidate], 100, ValueWeights())
+    assert graph.ranking_gain_scale == pytest.approx(0.02)  # median(.01 prior, .03 paired edit)
 
 
 def test_selector_keeps_a_bounded_core_and_a_lower_ranked_alternative():

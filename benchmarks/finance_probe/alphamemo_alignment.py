@@ -25,14 +25,20 @@ def next_open_return(open_prices: np.ndarray) -> np.ndarray:
 
 
 def load_csi300_panel(provider: Path, start: str, end: str):
+    return load_china_panel(provider, start, end, market='csi300')
+
+
+def load_china_panel(provider: Path, start: str, end: str, *, market: str):
     """Use AlphaMemo's native panel loading and dynamic constituent handling."""
     from sspm.evaluation.qlib_data import MARKET_SPECS, load_qlib_panel
 
+    if market not in {'csi300', 'csi500'}:
+        raise ValueError(f'Unsupported Chinese equity universe: {market}')
     if "csi300" not in MARKET_SPECS:
         MARKET_SPECS["csi300"] = replace(MARKET_SPECS["csi500"], name="csi300",
                                          qlib_market="csi300", instrument_file="csi300.txt",
                                          benchmark="SH000300")
-    return load_qlib_panel(market="csi300", provider_uri=str(provider), start_time=start, end_time=end)
+    return load_qlib_panel(market=market, provider_uri=str(provider), start_time=start, end_time=end)
 
 
 def load_settlement_open(panel, provider: Path) -> np.ndarray:

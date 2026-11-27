@@ -126,7 +126,12 @@ def main() -> None:
         raise ValueError("Qlib returned an empty portfolio report")
     net = report["return"] - report["cost"]
     wealth = (1 + net).cumprod()
-    benchmark = report["bench"].fillna(0)
+    benchmark = pd.to_numeric(report["bench"], errors="raise")
+    if not np.isfinite(benchmark).all():
+        missing = benchmark.index[~np.isfinite(benchmark)]
+        raise ValueError(
+            f"Benchmark unavailable for {len(missing)} portfolio sessions, first={missing[0]}; "
+            "select a common covered backtest interval before comparing excess returns")
     excess = net - benchmark
     sd = float(excess.std(ddof=1))
     result = {"strategy": args.strategy, "days": len(report), "net_total_return": float(wealth.iloc[-1] - 1),

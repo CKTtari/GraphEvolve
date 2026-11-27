@@ -29,6 +29,8 @@ class MemoryCard(BaseModel):
     variant_id: str
     parent_variant_id: str | None = None
     evidence_parent_ids: list[str] = Field(default_factory=list)
+    evidence_card_ids: list[str] = Field(default_factory=list)
+    evidence_roles: dict[str, str] = Field(default_factory=dict)
     question: str
     conclusion: str
     measured_facts: list[str] = Field(default_factory=list)
@@ -80,6 +82,8 @@ class MemoryGraph:
             "variant_id": card.variant_id,
             "parent_variant_id": card.parent_variant_id,
             "evidence_parent_ids": card.evidence_parent_ids,
+            "evidence_card_ids": card.evidence_card_ids,
+            "evidence_roles": card.evidence_roles,
             "method_family": card.method_family,
             "changed_factors": sorted(set(card.changed_factors)),
             "relation": card.relation,
@@ -131,18 +135,25 @@ class MemoryGraph:
         # directed links describe intellectual provenance; they are separate
         # from the single code-parent lineage link above.
         for evidence_id in card.evidence_parent_ids:
-            for other in existing:
-                if other.get("variant_id") != evidence_id:
-                    continue
+            matching = [other for other in existing if other.get('variant_id') == evidence_id]
+            selected = [other for other in matching if other['card_id'] in card.evidence_card_ids]
+            if not selected:
+                compatible = [other for other in matching
+                              if other.get('evaluation_context') == card.evaluation_context]
+                selected = (compatible or matching)[-1:]
+            for other in selected:
+                role = card.evidence_roles.get(other['card_id'], 'informed_by')
                 self._edge(
                     other,
                     node,
-                    relation="informed_by",
+                    relation=role,
                     edge_type="evidence",
                     weight=1.0,
-                    reason="本轮经验记录显式参考该已测量版本。",
+                    reason={
+                        'supports_rule': 'Agent 将这项观测解释为修订规则的支持证据；判断仍待后续检验。',
+                        'challenges_prior_rule': 'Agent 将这项观测解释为旧判断的反例；不等于证明新规则。',
+                    }.get(role, "本轮经验记录显式参考该已测量版本。"),
                 )
-                break
 
         # Keep semantic evidence links sparse and directed.  They supplement a
         # lineage edge; they do not connect every pair of cards in a family.
@@ -482,9 +493,12 @@ class ExperimentMemory:
             seen.add(card.card_id)
             row = {"relevance": score, "retrieval_source": source, **card.model_dump(mode="json")}
             if evaluation_context:
-                row['condition_match'] = card.evaluation_context == evaluation_context
-                if not row['condition_match']:
-                    row['evidence_use'] = 'hypothesis_only_until_revalidated'
+                from .evidence import condition_facts
+
+                row.update(condition_facts(card.evaluation_context, evaluation_context))
+                row["paired_measurement_available"] = (
+                    (card.comparison or {}).get("status") == "paired"
+                )
             row["memory_graph_trace"] = related_meta.get(
                 card.card_id,
                 self.graph.local_trace(card.card_id, task_id),

@@ -32,3 +32,4 @@ version = {attr = "graphevolve._version.__version__"}
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+pythonpath = ["."]

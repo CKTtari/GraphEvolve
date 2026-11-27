@@ -25,7 +25,7 @@ from .artifacts import ArtifactStore
 from .clock import active_monotonic
 from .coding_tools import CodingNeedsReplan, build_plan_with_tools
 from .dashboard import write_dashboard
-from .evidence import compare_runs
+from .evidence import compare_runs, find_measurement
 from .execution import Executor, Verifier
 from .llm import (
     LLMDeadlineExceeded,
@@ -46,6 +46,8 @@ from .project import (
 )
 from .repository import RepoMap
 from .schemas import (
+    RESEARCH_DECISION_MODES,
+    RESEARCH_VARIANTS,
     AssessmentArtifact,
     CandidatePath,
     CandidateProposalArtifact,
@@ -223,6 +225,8 @@ class GraphEvolve:
     def _budget_now(self) -> float:
         """Monotonic research clock, excluding provider request and retry waits."""
         llm = self.question_agent.llm
+        if callable(getattr(llm, 'research_clock', None)):
+            return llm.research_clock()
         token_budget = getattr(llm, "token_budget", None)
         return (active_monotonic() - float(getattr(llm, "api_wait_seconds", 0.0))
                 + (token_budget.seconds if token_budget else 0))
@@ -233,7 +237,15 @@ class GraphEvolve:
         llm: StructuredLLM,
         session_id: str | None = None,
         project_id: str | None = None,
+        research_variant: str = 'full',
+        research_decision_mode: str = 'direct',
     ) -> None:
+        if research_variant not in RESEARCH_VARIANTS:
+            raise ValueError('Unknown research variant')
+        if research_decision_mode not in RESEARCH_DECISION_MODES:
+            raise ValueError('Unknown research decision mode')
+        self.research_variant = research_variant
+        self.research_decision_mode = research_decision_mode
         self.root = Path(project_root).resolve()
         self.state_root = resolve_state_root(self.root, project_id)
         self.state_root.mkdir(parents=True, exist_ok=True)
@@ -326,6 +338,51 @@ class GraphEvolve:
             except Exception as exc:  # noqa: BLE001 - monitoring must not stop research.
                 logger.debug("initial dashboard export failed: %s", exc)
 
+    def advance_research_stage(self, contract: TaskContract, stage_id: str) -> str | None:
+        """Continue one task stream with new data and a fresh condition-specific scoreboard."""
+        if self.project is None or self.session is None:
+            self._ensure_project_session(contract)
+            self.projects.append_event(self.project, self.session_id, 'research_stage_started',
+                                       {'stage_id': stage_id, 'evaluation_context': contract.evaluation_context})
+            return None
+        if self.project.task_id != contract.task_id:
+            raise ValueError('A research stage must belong to the same task stream')
+        if self.session.status != 'completed':
+            raise ValueError('Complete the current research session before advancing its data')
+        previous_events = self.projects.events(self.project, self.session_id, limit=100000)
+        parent = self.project.incumbent_variant_id
+        for event in reversed(previous_events):
+            if event['kind'] == 'research_action_finished' and event['payload']['action'] == 'stop':
+                result = self.store.get(event['payload']['result_id'])
+                observation = result['payload']['observation']
+                if not observation.get('action_error') and observation.get('selected_version_id'):
+                    parent = observation['selected_version_id']
+                    break
+            if event['kind'] == 'research_stage_started':
+                parent = parent or event['payload'].get('inherited_version_id')
+                break
+        policy = next((event['payload'] for event in reversed(previous_events)
+                       if event['kind'] == 'policy_changed'), None)
+        previous_session = self.session_id
+        if parent:
+            candidate = self.projects.get_candidate(self.project, parent)
+            self.projects.checkpoint_candidate(self.project, candidate, contract)
+            self.project.incumbent_commit = candidate.commit
+        self.project.template = str(Path(contract.workspace_template).resolve())
+        self.project.incumbent_metric = None
+        self.project.incumbent_variant_id = None
+        self.projects._write_json(self.projects.project_path(self.project) / 'project.json',
+                                  asdict(self.project))
+        self.session = self.projects.start_session(self.project)
+        self.session_id = self.session.session_id
+        self.projects.append_event(self.project, self.session_id, 'research_stage_started',
+                                   {'stage_id': stage_id, 'previous_session_id': previous_session,
+                                    'inherited_version_id': parent,
+                                    'evaluation_context': contract.evaluation_context})
+        if policy:
+            self.projects.append_event(self.project, self.session_id, 'policy_changed', policy)
+        return parent
+
     @staticmethod
     def _budget_reserve(contract: TaskContract, remaining_seconds: int) -> int:
         """Reserve time for final output and one last recovery decision.
@@ -349,17 +406,20 @@ class GraphEvolve:
         hypothesis_override: HypothesisArtifact | None = None,
         constraint_feedback: str | None = None,
         change_override: ChangeRequestArtifact | None = None,
+        selected_proposal_id: str | None = None,
     ) -> IterationResult:
         iteration_started = self._budget_now()
         self._ensure_project_session(contract)
         assert self.project is not None and self.session is not None
+        independent_branch = bool(change_override and change_override.start_from_template)
+        if independent_branch and (parent_variant_id or change_override.parent_variant_id):
+            raise ValueError("An independent branch cannot inherit a code parent")
         code_parent_variant_id = parent_variant_id
-        if code_parent_variant_id is None:
+        if code_parent_variant_id is None and selected_proposal_id is None and not independent_branch:
             code_parent_variant_id = self.project.incumbent_variant_id
-        graph_parent_variant_id = (
-            code_parent_variant_id
-            or self.graph.best_outcome_id(contract.maximize_metric)
-        )
+        graph_parent_variant_id = code_parent_variant_id
+        if graph_parent_variant_id is None and selected_proposal_id is None and not independent_branch:
+            graph_parent_variant_id = self.graph.best_outcome_id(contract.maximize_metric)
         state = self._state(contract, remaining_seconds, graph_parent_variant_id)
         state_id = self.store.put("research_state", state)
         self.projects.append_event(
@@ -400,14 +460,25 @@ class GraphEvolve:
         )
         # Coverage is advisory. Schema recovery fixes missing method metadata;
         # it must not force a new research batch or different method family.
-        attached = self.graph.attach_proposals(
-            graph_parent_variant_id, proposals.candidates, state.iteration,
-            incumbent_metric=state.best_metric,
-            result_kind=contract.execution_mode,
-        )
+        if selected_proposal_id is not None:
+            stored = dict(self.graph.frontier_changes(limit=100000)).get(selected_proposal_id)
+            if (stored is None or change_override is None
+                    or stored.parent_variant_id != code_parent_variant_id
+                    or method_signature(stored) != method_signature(change_override)):
+                raise ValueError("Selected proposal must match the registered method and code parent")
+            attached = [(selected_proposal_id, change_override)]
+        else:
+            attached = self.graph.attach_proposals(
+                graph_parent_variant_id, proposals.candidates, state.iteration,
+                incumbent_metric=state.best_metric,
+                result_kind=contract.execution_mode,
+            )
         if change_override is not None and not attached:
             attached = [(identifier, saved) for identifier, saved in self.graph.frontier_changes(limit=100000)
-                        if method_signature(saved) == method_signature(change_override)]
+                        if method_signature(saved) == method_signature(change_override)
+                        and saved.parent_variant_id == graph_parent_variant_id
+                        and self.graph.graph.nodes[identifier].get("result_kind", "experiment")
+                        == contract.execution_mode]
         if change_override is not None and attached:
             # Reuse graph identity while executing this action's exact declaration.
             attached = [(attached[0][0], change_override)]
@@ -619,6 +690,7 @@ class GraphEvolve:
             self.session,
             contract,
             change.parent_variant_id or code_parent_variant_id,
+            from_baseline=independent_branch or (selected_proposal_id is not None and code_parent_variant_id is None),
         )
         workspace = Path(candidate.workspace)
         if getattr(self.question_agent.llm, "supports_coding_tools", False):
@@ -1294,6 +1366,10 @@ class GraphEvolve:
                         if (run.return_code == 0 and run.evaluation_evidence is not None
                                 and current_change.parent_variant_id):
                             parent_card = self.experiment_memory.for_variant(current_change.parent_variant_id)
+                            matched = find_measurement(self.experiment_memory, self.store, self.graph.graph,
+                                                       current_change.parent_variant_id, contract.evaluation_context)
+                            if matched:
+                                _, parent_card, _ = matched
                             parent_artifact = (self.store.get(parent_card.run_artifact_id)
                                                if parent_card and parent_card.run_artifact_id else None)
                             if parent_artifact:
@@ -1770,6 +1846,8 @@ class GraphEvolve:
                 project_id=self.project.project_id,
                 session_id=self.session.session_id,
             )
+            if (self.projects.project_path(self.project) / 'stream_progress.json').is_file():
+                (self.projects.project_path(self.project) / 'dashboard.html').write_bytes(dashboard_path.read_bytes())
         except Exception as exc:  # noqa: BLE001 - dashboard export must not stop research.
             logger.debug("final dashboard export failed: %s", exc)
         return results
@@ -2388,12 +2466,36 @@ class GraphEvolve:
         project_path = self.projects.project_path(project)
         graph = ExperimentPathGraph(project_path / "memory" / "experiment_graph.json")
         memory = ExperimentMemory(project_path / "memory")
+        stream_progress = (json.loads((project_path / 'stream_progress.json').read_text(encoding='utf-8'))
+                           if (project_path / 'stream_progress.json').is_file() else None)
+        project_view = (stream_progress is not None and Path(target).resolve().parent == project_path.resolve())
+        events = self.projects.events(project, selected_session, limit=100000)
+        stages = []
+        if project_view:
+            # Each trading-time review opens a session. The project landing
+            # page must use all of them, while session pages stay scoped.
+            events = []
+            records = [self.projects.load_session(project, path.name)
+                       for path in (project_path / 'sessions').iterdir()
+                       if (path / 'session.json').is_file()]
+            for index, record in enumerate(sorted(records, key=lambda item: item.created_at), 1):
+                rows = self.projects.events(project, record.session_id, limit=100000)
+                stage = next((event['payload'] for event in rows
+                              if event['kind'] == 'research_stage_started'), {})
+                stages.append({'index': index, 'session_id': record.session_id,
+                               'evaluation_context': stage.get('evaluation_context', {})})
+                events.extend({**event, 'session_id': record.session_id, 'stage_index': index}
+                              for event in rows)
+            events.sort(key=lambda event: event.get('at', ''))
         payload = {
             "project": asdict(project),
             "session": asdict(session),
+            "stream_progress": stream_progress,
+            "event_scope": 'project' if project_view else 'session',
+            "research_stages": stages,
             "budget": (json.loads((project_path / 'budget.json').read_text(encoding='utf-8'))
                        if (project_path / 'budget.json').is_file() else {}),
-            "events": self.projects.events(project, selected_session, limit=100000),
+            "events": events,
             "method_graph": graph.export_payload(),
             "memory_graph": {
                 "directed": True,

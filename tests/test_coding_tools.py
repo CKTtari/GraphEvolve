@@ -55,7 +55,8 @@ def _change():
                                  research_question="change one value", rationale="test")
 
 
-def test_transient_coding_request_retries_without_losing_session(tmp_path):
+@pytest.mark.parametrize('failure', ['transient', 'empty'])
+def test_transient_coding_request_retries_without_losing_session(tmp_path, failure):
     (tmp_path / "solution.py").write_text("x = 1\n", encoding="utf-8")
 
     class FakeLLM:
@@ -64,7 +65,14 @@ def test_transient_coding_request_retries_without_losing_session(tmp_path):
         def coding_tool_turn(self, messages, tools):
             self.calls += 1
             if self.calls == 1:
+                if failure == 'empty':
+                    return {'role': 'assistant', 'content': ' ', 'reasoning_content': 'Next edit'}
                 raise LLMTransientError("connection failed")
+            if self.calls == 2 and failure == 'empty':
+                assert self.coding_tool_choice == 'required'
+                assert messages[-2]['reasoning_content'] == 'Next edit'
+            if self.calls == 3 and failure == 'empty':
+                assert self.coding_tool_choice == 'auto'
             if self.calls == 2:
                 return {"role": "assistant", "tool_calls": [{"id": "1", "function":
                         {"name": "read_file", "arguments": json.dumps({"path": "solution.py"})}}]}
@@ -148,8 +156,22 @@ def test_tool_workspace_protects_data_and_checks_syntax(tmp_path):
     else:
         raise AssertionError("data file was editable")
     workspace.read("solution.py")
-    workspace.edit("solution.py", "x = 1", "x = (", "bad syntax")
+    workspace.edit("solution.py", "x = 1", "x = (")
+    assert workspace.edits[-1].purpose == _change().title
     assert "Syntax check passed" not in workspace.check()
+
+
+def test_default_support_file_read_can_continue_at_next_line(tmp_path):
+    rows = [f"row_{i}" for i in range(1, 87)]
+    (tmp_path / "train.csv").write_text("\n".join(rows), encoding="utf-8")
+    (tmp_path / "solution.py").write_text("\n".join(rows), encoding="utf-8")
+    workspace = CodingWorkspace(tmp_path, _contract(tmp_path), _change())
+    first_page = workspace.read("train.csv")
+    assert "80: row_80" in first_page and "81: row_81" not in first_page
+    assert "offset=81, limit=80" in first_page
+    assert "81: row_81" in workspace.read("train.csv", offset=81)
+    assert "81: row_81" in workspace.read("train.csv", limit=100)
+    assert "81: row_81" in workspace.read("solution.py")
 
 
 def test_parent_snapshot_stays_original_during_repair(tmp_path):
@@ -317,7 +339,7 @@ def test_coding_loop_reports_ready_outputs_and_budget_without_reusing_stale_outp
     assert plan.edits[0].new_text == 'x = 2'
 
 
-@pytest.mark.parametrize('changed_after_run', [False, 'edit', 'failure'])
+@pytest.mark.parametrize('changed_after_run', [False, 'edit', 'failure', 'independent'])
 def test_delivery_reserve_submits_only_unchanged_output_producing_code(tmp_path, monkeypatch, changed_after_run):
     from graphevolve import coding_tools
     from graphevolve.budget import TokenBudget
@@ -332,8 +354,17 @@ def test_delivery_reserve_submits_only_unchanged_output_producing_code(tmp_path,
             self.token_budget = TokenBudget()
             self.resource_limit_seconds = 1000
             self.resource_started = self.api_wait_seconds = 0.
+            if changed_after_run == 'independent':
+                self.request_remaining_seconds = lambda: 900
+                self.request_input_tokens_remaining = lambda: 800000
+                self.request_output_tokens_remaining = lambda: 40000
 
         def coding_tool_turn(self, messages, tools):
+            if changed_after_run == 'independent' and self.step == 3:
+                assert 'Local research time remaining: 900.0 seconds.' in messages[-1]['content']
+                assert 'Input tokens remaining: 800,000.' in messages[-1]['content']
+                assert 'Output tokens remaining: 40,000.' in messages[-1]['content']
+                assert 'token-equivalent cost' not in messages[-1]['content']
             actions = [
                 [('read_file', {'path': 'solution.py'})],
                 [('edit_file', {'path': 'solution.py', 'old_string': 'x = 1', 'new_string': 'x = 2', 'purpose': 'fix'})],
